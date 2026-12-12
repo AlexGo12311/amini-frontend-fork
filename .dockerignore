@@ -1,0 +1,13 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+agents.md
+docs
+tests
+node_modules
+.env
+*.pem
+*.key
+*.log

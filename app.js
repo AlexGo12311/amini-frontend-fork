@@ -343,14 +343,64 @@ function setAccessToken(data) {
   }, Math.max(15000, (expiresIn - 60) * 1000));
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function withLocalRefreshLock(lockName, operation) {
+  const key = `amini.refreshLock:${lockName}`;
+  const ownerToken = randomId();
+  let acquired = false;
+  while (!acquired) {
+    const now = Date.now();
+    let owner = null;
+    try { owner = JSON.parse(localStorage.getItem(key) || 'null'); } catch { owner = null; }
+    if (!owner?.expiresAt || owner.expiresAt <= now) {
+      try {
+        localStorage.setItem(key, JSON.stringify({ token: ownerToken, expiresAt: now + 45000 }));
+        const confirmed = JSON.parse(localStorage.getItem(key) || 'null');
+        acquired = confirmed?.token === ownerToken;
+      } catch {
+        break;
+      }
+    }
+    if (!acquired) await sleep(50 + Math.random() * 100);
+  }
+  if (!acquired) return operation();
+  try {
+    return await operation();
+  } finally {
+    try {
+      const current = JSON.parse(localStorage.getItem(key) || 'null');
+      if (current?.token === ownerToken) localStorage.removeItem(key);
+    } catch { /* блокировка сама истечёт */ }
+  }
+}
+
+async function withRefreshLock(operation) {
+  const lockName = `amini-refresh:${state.apiUrl}`;
+  if (navigator.locks?.request) return navigator.locks.request(lockName, operation);
+  return withLocalRefreshLock(lockName, operation);
+}
+
+function refreshMarkerKey() {
+  return `refreshInProgress:${state.apiUrl}`;
+}
+
 async function refreshAccessToken() {
   if (state.refreshPromise) return state.refreshPromise;
-  state.refreshPromise = (async () => {
+  state.refreshPromise = (async () => withRefreshLock(async () => {
+    const markerKey = refreshMarkerKey();
+    if (await getMeta(markerKey)) {
+      throw new Error('Предыдущий refresh был прерван до получения ответа. Старая refresh-cookie больше не используется.');
+    }
+    await setMeta(markerKey, { id: randomId(), startedAt: Date.now() });
     const response = await fetch(`${state.apiUrl}/auth/refresh`, {
       method: 'POST',
       credentials: 'include'
     });
     const data = await parseResponse(response, 'json');
+    await deleteMeta(markerKey);
     try {
       assertAccessTokenIdentity(data.access_token, state.user?.id, state.deviceId);
     } catch (error) {
@@ -363,7 +413,7 @@ async function refreshAccessToken() {
     setAccessToken(data);
     if (state.wsAuthenticated) sendWs('reauth', { token: state.accessToken });
     return data;
-  })().finally(() => {
+  }))().finally(() => {
     state.refreshPromise = null;
   });
   return state.refreshPromise;
@@ -371,17 +421,14 @@ async function refreshAccessToken() {
 
 function handleRefreshFailure(error) {
   if (!state.accessToken) return;
+  clearSessionMemory();
+  void deleteMeta('sessionProfile');
+  renderAuthVisibility();
   if (error instanceof ApiError && [401, 403].includes(error.status)) {
-    clearSessionMemory();
-    renderAuthVisibility();
     setNotice('Сессия истекла, войдите снова', true);
     return;
   }
-  setNotice('Сервер временно недоступен. Обновление сессии будет повторено автоматически.', true);
-  clearTimeout(state.refreshTimer);
-  state.refreshTimer = setTimeout(() => {
-    refreshAccessToken().catch(handleRefreshFailure);
-  }, 30000);
+  setNotice('Не удалось безопасно обновить сессию. Повторное использование старой refresh-cookie запрещено, войдите снова.', true);
 }
 
 function validatePassword(password, username = '') {
@@ -506,6 +553,7 @@ async function performLogin(username, password) {
     }).catch(() => null);
     throw new Error('Сохранённая привязка устройства принадлежит другому user_id. Отметьте «Войти как новое устройство».');
   }
+  await deleteMeta(refreshMarkerKey());
   state.user = { ...data.user, id: responseUserId };
   state.deviceId = responseDeviceId;
   state.deviceName = useStoredDevice && storedProfile?.deviceId === state.deviceId
@@ -551,16 +599,24 @@ async function restoreSession() {
     if (state.deviceId !== canonicalUuid(profile.deviceId, 'device_id')) {
       throw new Error('Refresh вернул другое устройство');
     }
+  } catch (error) {
+    clearSessionMemory();
+    await deleteMeta('sessionProfile');
+    renderAuthVisibility();
+    if (error instanceof ApiError && [401, 403].includes(error.status)) {
+      setNotice('Сессия истекла, войдите снова', true);
+    } else {
+      setNotice('Не удалось безопасно восстановить сессию. Войдите снова.', true);
+    }
+    return;
+  }
+  try {
     await ensureDeviceKey();
     await bootstrapAuthenticated();
   } catch (error) {
     clearSessionMemory();
     renderAuthVisibility();
-    if (error instanceof ApiError && [401, 403].includes(error.status)) {
-      setNotice('Сессия истекла, войдите снова', true);
-    } else {
-      setNotice(error.message || 'Не удалось восстановить сессию', true);
-    }
+    setNotice(error.message || 'Не удалось загрузить сессию', true);
   }
 }
 
@@ -696,6 +752,7 @@ async function logout() {
   const deleteKeys = els.deleteKeysOnLogout.checked;
   clearSessionMemory();
   await deleteMeta('sessionProfile');
+  await deleteMeta(refreshMarkerKey());
   if (deleteKeys) {
     for (const entry of await dbGetAll('keyVersions')) {
       if (entry.deviceId === currentDeviceId || entry.userId === userId || knownDeviceIds.has(entry.deviceId)) {
@@ -1648,9 +1705,13 @@ function handleEncryptionOrSendError(error, chat) {
 
 function updateComposer() {
   const length = [...els.messageInput.value].length;
+  els.messageInput.style.height = 'auto';
+  els.messageInput.style.height = `${Math.min(Math.max(els.messageInput.scrollHeight, 38), 132)}px`;
   els.charCounter.textContent = `${length}/${MAX_MESSAGE_CHARS}`;
+  els.charCounter.hidden = length < 3500;
   els.charCounter.classList.toggle('error-text', length > MAX_MESSAGE_CHARS);
   els.convertLongButton.hidden = length <= MAX_MESSAGE_CHARS;
+  els.messageInput.classList.toggle('meta-visible', length >= 3500);
 }
 
 async function sendLongTextAsFile() {

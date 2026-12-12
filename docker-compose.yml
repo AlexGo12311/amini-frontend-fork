@@ -1,0 +1,34 @@
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: amini-frontend:local
+    container_name: amini-frontend
+    restart: unless-stopped
+    environment:
+      FRONTEND_HOST: 0.0.0.0
+      FRONTEND_PORT: ${FRONTEND_PORT:-5173}
+      BACKEND_URL: ${BACKEND_URL:-https://api.cdnfolder.ru}
+      TLS_KEY_FILE: ${TLS_KEY_FILE:-}
+      TLS_CERT_FILE: ${TLS_CERT_FILE:-}
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-5173}:${FRONTEND_PORT:-5173}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('net').connect(Number(process.env.FRONTEND_PORT||5173),'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1)).setTimeout(2000,()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 3s
+
+networks:
+  default:
+    name: amini-frontend
