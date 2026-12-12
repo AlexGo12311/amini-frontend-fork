@@ -1,0 +1,2841 @@
+'use strict';
+
+import { dbGet, dbPut, dbDelete, dbGetAll, getMeta, setMeta, deleteMeta, migrateLegacyKeys } from './js/db.js';
+import {
+  additionalData,
+  base64ToBytes,
+  bytesToBase64,
+  canonicalChatId,
+  canonicalUuid,
+  constantTimeEqualBytes,
+  createDeviceKeyEntry,
+  createKeyBackup,
+  decodeMessagePayload,
+  decryptBytes,
+  directChatId,
+  encodeFilePayload,
+  encodeTextPayload,
+  encryptBytes,
+  exportAesKeyBytes,
+  fileAdditionalData,
+  formatFingerprint,
+  hydrateDeviceKeyEntry,
+  importAesKeyBytes,
+  importPublicKey,
+  randomId,
+  restoreKeyBackup,
+  sha256HexBytes,
+  unwrapAesKeyBytes,
+  wrapAesKeyForDevices,
+  wrapRawAesKey
+} from './js/crypto.js';
+
+const DEFAULT_API_URL = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:5173';
+const MAX_MESSAGE_CHARS = 4000;
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const DECRYPTION_FAILURE_TEXT = 'Не удалось расшифровать сообщение';
+const COMMON_PASSWORDS = new Set(['password', 'qwerty123', '1234567890', 'password123', 'admin123', 'Str0ng!Pass_26']);
+
+const state = {
+  apiUrl: initialApiUrl(),
+  accessToken: null,
+  tokenExpiresAt: 0,
+  refreshTimer: null,
+  refreshPromise: null,
+  user: null,
+  deviceId: null,
+  deviceName: '',
+  deviceKey: null,
+  users: [],
+  usersCursor: null,
+  usersQuery: '',
+  chats: [],
+  activeChatId: null,
+  activePeerId: null,
+  activeMembers: [],
+  messages: {},
+  cursors: {},
+  hasMore: {},
+  plaintext: {},
+  fileMeta: {},
+  fileKeys: {},
+  pending: new Map(),
+  online: new Set(),
+  ws: null,
+  wsAuthenticated: false,
+  wsManualClose: false,
+  wsBackoff: 1000,
+  wsPingTimer: null,
+  wsReconnectTimer: null,
+  wsConnectTimeout: null,
+  wsConnectionId: 0,
+  lastSeq: 0,
+  syncPromise: null,
+  keyWarnings: {},
+  devices: [],
+  capabilities: { admin: false, auditor: false },
+  pushSubscription: null,
+  searchMatches: [],
+  searchIndex: -1,
+  sideView: 'chats'
+};
+
+const els = {};
+const ids = [
+  'connectionBanner', 'notice', 'authView', 'appView', 'apiForm', 'apiUrl', 'httpStatus', 'wsStatus',
+  'loginForm', 'loginUsername', 'loginPassword', 'loginNewDevice', 'loginError', 'registerForm', 'registerUsername',
+  'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
+  'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
+  'devicesPanel', 'settingsPanel', 'adminPanel', 'newGroupButton', 'chatList', 'userSearch', 'userList',
+  'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus', 'vapidKeyInput',
+  'saveVapidButton', 'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
+  'deleteBackupButton', 'backupStatus', 'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus',
+  'exportDataButton', 'deleteAccountButton', 'privacyStatus', 'refreshAdminButton', 'adminUsers', 'auditEventType',
+  'auditRequestId', 'loadAuditButton', 'verifyAuditButton', 'loadMetricsButton', 'auditOutput', 'auditList',
+  'chatBackButton', 'chatTitle', 'chatMeta', 'chatFingerprint', 'muteChatButton', 'groupInfoButton',
+  'keyWarning', 'keyWarningText', 'trustKeysButton', 'messageSearch', 'searchStatus', 'messages',
+  'composerForm', 'fileInput', 'attachmentButton', 'messageInput', 'charCounter', 'convertLongButton',
+  'sendButton', 'groupDialog', 'groupForm', 'groupName', 'groupMembers', 'groupError', 'cancelGroupButton',
+  'detailsPane'
+];
+
+document.addEventListener('DOMContentLoaded', init);
+
+function init() {
+  cacheElements();
+  bindEvents();
+  els.apiUrl.value = state.apiUrl;
+  renderAuthVisibility();
+  void checkHealth();
+  void navigator.serviceWorker?.register('/sw.js').catch(() => null);
+  void restoreSession();
+}
+
+function cacheElements() {
+  for (const id of ids) els[id] = document.getElementById(id);
+}
+
+function bindEvents() {
+  els.apiForm.addEventListener('submit', event => void onApiSubmit(event));
+  els.loginForm.addEventListener('submit', event => void login(event));
+  els.registerForm.addEventListener('submit', event => void register(event));
+  els.policyLink.addEventListener('click', () => els.policyDialog.showModal());
+  els.closePolicyButton.addEventListener('click', () => els.policyDialog.close());
+  els.logoutButton.addEventListener('click', () => void logout());
+  document.querySelectorAll('.side-tab').forEach(button => button.addEventListener('click', () => setSideView(button.dataset.side)));
+  els.userSearch.addEventListener('input', debounce(() => void searchUsers(), 250));
+  els.moreUsersButton.addEventListener('click', () => void loadUsers(false));
+  els.newGroupButton.addEventListener('click', openGroupDialog);
+  els.groupForm.addEventListener('submit', event => void createGroup(event));
+  els.cancelGroupButton.addEventListener('click', () => els.groupDialog.close());
+  els.chatBackButton.addEventListener('click', closeChatView);
+  els.muteChatButton.addEventListener('click', () => void toggleMute());
+  els.groupInfoButton.addEventListener('click', () => void openGroupDetails());
+  els.trustKeysButton.addEventListener('click', () => void trustChangedKeys());
+  els.messages.addEventListener('scroll', () => void maybeLoadOlder());
+  els.composerForm.addEventListener('submit', event => void sendCurrentMessage(event));
+  els.messageInput.addEventListener('input', updateComposer);
+  els.messageInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      els.composerForm.requestSubmit();
+    }
+  });
+  els.attachmentButton.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', () => void sendSelectedFile());
+  els.convertLongButton.addEventListener('click', () => void sendLongTextAsFile());
+  els.messageSearch.addEventListener('input', debounce(searchLocalMessages, 250));
+  els.refreshDevicesButton.addEventListener('click', () => void loadDevices(true));
+  els.notificationsButton.addEventListener('click', () => void togglePushNotifications());
+  els.saveVapidButton.addEventListener('click', () => void saveVapidKey());
+  els.createBackupButton.addEventListener('click', () => void createBackup());
+  els.restoreBackupButton.addEventListener('click', () => void restoreBackup());
+  els.deleteBackupButton.addEventListener('click', () => void deleteBackup());
+  els.changePasswordButton.addEventListener('click', () => void changePassword());
+  els.exportDataButton.addEventListener('click', () => void exportData());
+  els.deleteAccountButton.addEventListener('click', () => void deleteAccount());
+  els.refreshAdminButton.addEventListener('click', () => void loadAdminUsers(true));
+  els.loadAuditButton.addEventListener('click', () => void loadAudit(true));
+  els.verifyAuditButton.addEventListener('click', () => void verifyAudit());
+  els.loadMetricsButton.addEventListener('click', () => void loadMetrics());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) markActiveChatRead();
+  });
+  window.addEventListener('online', () => connectWs());
+}
+
+function initialApiUrl() {
+  try {
+    return normalizeApiUrl(localStorage.getItem('amini.apiUrl') || DEFAULT_API_URL);
+  } catch {
+    return DEFAULT_API_URL;
+  }
+}
+
+function normalizeApiUrl(value) {
+  let raw = String(value || '').trim().replace(/\/+$/, '');
+  if (!raw) raw = DEFAULT_API_URL;
+  if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
+  const url = new URL(raw);
+  const path = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+  return `${url.origin}${path}`;
+}
+
+function debounce(fn, ms) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+function node(tag, className = '', text = undefined) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function makeButton(text, onClick, className = '') {
+  const button = node('button', className, text);
+  button.type = 'button';
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function setNotice(text, isError = false) {
+  els.notice.textContent = text || '';
+  els.notice.classList.toggle('error', Boolean(text && isError));
+}
+
+function showError(error, target = null) {
+  console.error(error);
+  let message = error?.message || String(error);
+  if (error?.status === 429 && error.retryAfter) message += `. Повторите через ${error.retryAfter} с.`;
+  if (target) target.textContent = message;
+  else setNotice(message, true);
+}
+
+function itemsOf(data, ...keys) {
+  if (Array.isArray(data)) return data;
+  for (const key of keys) if (Array.isArray(data?.[key])) return data[key];
+  return [];
+}
+
+function formatTime(value) {
+  const date = typeof value === 'number' ? new Date(value) : new Date(value || Date.now());
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
+}
+
+function escapeId(value) {
+  return CSS.escape(String(value));
+}
+
+async function onApiSubmit(event) {
+  event.preventDefault();
+  try {
+    state.apiUrl = normalizeApiUrl(els.apiUrl.value);
+    localStorage.setItem('amini.apiUrl', state.apiUrl);
+    els.apiUrl.value = state.apiUrl;
+    await checkHealth();
+    setNotice('API URL сохранён. Для продолжения выполните вход.');
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function checkHealth() {
+  els.httpStatus.textContent = 'HTTP: проверка…';
+  try {
+    const response = await fetch(`${state.apiUrl}/healthz`, { credentials: 'include' });
+    els.httpStatus.textContent = response.ok ? 'HTTP: ok' : `HTTP: ошибка ${response.status}`;
+  } catch {
+    els.httpStatus.textContent = 'HTTP: недоступен';
+  }
+}
+
+class ApiError extends Error {
+  constructor(status, payload, raw = '') {
+    super(payload?.error?.message || raw || `HTTP ${status}`);
+    this.status = status;
+    this.code = payload?.error?.code || 'HTTP_ERROR';
+    this.details = payload?.error?.details || [];
+    this.requestId = payload?.error?.request_id;
+  }
+}
+
+async function parseResponse(response, responseType) {
+  if (response.status === 204) return {};
+  if (!response.ok) {
+    const raw = await response.text();
+    let payload = null;
+    try { payload = raw ? JSON.parse(raw) : null; } catch { payload = null; }
+    const error = new ApiError(response.status, payload, raw);
+    error.retryAfter = response.headers.get('retry-after');
+    throw error;
+  }
+  if (responseType === 'blob') return response.blob();
+  if (responseType === 'text') return response.text();
+  const raw = await response.text();
+  return raw ? JSON.parse(raw) : {};
+}
+
+async function api(path, { method = 'GET', body, auth = true, retry = true, responseType = 'json' } = {}) {
+  const headers = {};
+  let requestBody;
+  if (body instanceof FormData) requestBody = body;
+  else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    requestBody = JSON.stringify(body);
+  }
+  if (auth && state.accessToken) headers.Authorization = `Bearer ${state.accessToken}`;
+
+  try {
+    const response = await fetch(`${state.apiUrl}${path}`, {
+      method,
+      headers,
+      body: requestBody,
+      credentials: 'include'
+    });
+    return await parseResponse(response, responseType);
+  } catch (error) {
+    if (auth && retry && error instanceof ApiError && error.status === 401 && error.code === 'TOKEN_EXPIRED') {
+      try {
+        await refreshAccessToken();
+      } catch (refreshError) {
+        handleRefreshFailure(refreshError);
+        throw refreshError;
+      }
+      return api(path, { method, body, auth, retry: false, responseType });
+    }
+    throw error;
+  }
+}
+
+function accessTokenClaims(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3 || !parts[1]) throw new Error('Access token не является JWT');
+  const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
+  try {
+    return JSON.parse(new TextDecoder().decode(base64ToBytes(padded)));
+  } catch {
+    throw new Error('Не удалось разобрать claims access token');
+  }
+}
+
+function assertAccessTokenIdentity(token, userId, deviceId) {
+  const claims = accessTokenClaims(token);
+  const tokenUserId = canonicalUuid(claims.sub, 'JWT sub');
+  const tokenDeviceId = canonicalUuid(claims.did, 'JWT did');
+  if (tokenUserId !== canonicalUuid(userId, 'user_id') || tokenDeviceId !== canonicalUuid(deviceId, 'device_id')) {
+    throw new Error('Access token не соответствует активным пользователю или устройству');
+  }
+}
+
+function setAccessToken(data) {
+  state.accessToken = data.access_token;
+  const expiresIn = Number(data.expires_in || 900);
+  state.tokenExpiresAt = Date.now() + expiresIn * 1000;
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    refreshAccessToken().catch(error => handleRefreshFailure(error));
+  }, Math.max(15000, (expiresIn - 60) * 1000));
+}
+
+async function refreshAccessToken() {
+  if (state.refreshPromise) return state.refreshPromise;
+  state.refreshPromise = (async () => {
+    const response = await fetch(`${state.apiUrl}/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await parseResponse(response, 'json');
+    try {
+      assertAccessTokenIdentity(data.access_token, state.user?.id, state.deviceId);
+    } catch (error) {
+      await deleteMeta('sessionProfile');
+      clearSessionMemory();
+      renderAuthVisibility();
+      setNotice('Refresh вернул сессию другого пользователя или устройства. Выполните вход заново.', true);
+      throw error;
+    }
+    setAccessToken(data);
+    if (state.wsAuthenticated) sendWs('reauth', { token: state.accessToken });
+    return data;
+  })().finally(() => {
+    state.refreshPromise = null;
+  });
+  return state.refreshPromise;
+}
+
+function handleRefreshFailure(error) {
+  if (!state.accessToken) return;
+  if (error instanceof ApiError && [401, 403].includes(error.status)) {
+    clearSessionMemory();
+    renderAuthVisibility();
+    setNotice('Сессия истекла, войдите снова', true);
+    return;
+  }
+  setNotice('Сервер временно недоступен. Обновление сессии будет повторено автоматически.', true);
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    refreshAccessToken().catch(handleRefreshFailure);
+  }, 30000);
+}
+
+function validatePassword(password, username = '') {
+  const errors = [];
+  const specials = '!@#$%^&*()_+-=.,?';
+  if (password.length < 10 || password.length > 64) errors.push('длина должна быть 10–64 символа');
+  if (!/[a-z]/.test(password)) errors.push('нужна строчная латинская буква');
+  if (!/[A-Z]/.test(password)) errors.push('нужна прописная латинская буква');
+  if (!/\d/.test(password)) errors.push('нужна цифра');
+  if (![...password].some(char => specials.includes(char))) errors.push('нужен спецсимвол');
+  if (![...password].every(char => /[A-Za-z0-9]/.test(char) || specials.includes(char))) errors.push('есть недопустимые символы');
+  if (username && password.toLowerCase() === username.toLowerCase()) errors.push('пароль не должен совпадать с username');
+  if (COMMON_PASSWORDS.has(password)) errors.push('пароль слишком распространён');
+  return errors;
+}
+
+function validateUsername(username) {
+  return /^[A-Za-z0-9_.-]{3,50}$/.test(username) && /[A-Za-z]/.test(username);
+}
+
+async function register(event) {
+  event.preventDefault();
+  els.registerError.textContent = '';
+  const username = els.registerUsername.value.trim();
+  const password = els.registerPassword.value;
+  if (!validateUsername(username)) {
+    els.registerUsername.classList.add('invalid-input');
+    els.registerError.textContent = 'Username: 3–50 символов, латиница, цифры, _, -, .; минимум одна буква';
+    return;
+  }
+  els.registerUsername.classList.toggle('invalid-input', !validateUsername(username));
+  els.registerPassword.classList.remove('invalid-input');
+  const passwordErrors = validatePassword(password, username);
+  if (passwordErrors.length) {
+    els.registerPassword.classList.add('invalid-input');
+    els.registerError.textContent = passwordErrors.join('; ');
+    return;
+  }
+  if (!els.registerConsent.checked) {
+    els.registerError.textContent = 'Необходимо согласие на обработку персональных данных';
+    return;
+  }
+  try {
+    await api('/register', {
+      method: 'POST',
+      auth: false,
+      body: {
+        username,
+        password,
+        consent: { accepted: true, policy_version: '1.0' }
+      }
+    });
+    els.registerPassword.value = '';
+    els.loginUsername.value = username;
+    setNotice('Регистрация завершена. Теперь войдите в систему.');
+  } catch (error) {
+    showError(error, els.registerError);
+  }
+}
+
+function detectDeviceName() {
+  const ua = navigator.userAgent;
+  const browser = ua.includes('Firefox') ? 'Firefox' : ua.includes('Edg') ? 'Edge' : ua.includes('Chrome') ? 'Chrome' : ua.includes('Safari') ? 'Safari' : 'Browser';
+  const os = ua.includes('Windows') ? 'Windows' : ua.includes('Android') ? 'Android' : ua.includes('iPhone') || ua.includes('iPad') ? 'iOS' : ua.includes('Mac') ? 'macOS' : 'Linux';
+  return `${browser} / ${os}`;
+}
+
+async function login(event) {
+  event.preventDefault();
+  els.loginError.textContent = '';
+  const username = els.loginUsername.value.trim();
+  const password = els.loginPassword.value;
+  try {
+    await performLogin(username, password);
+  } catch (error) {
+    showError(error, els.loginError);
+  }
+}
+
+async function performLogin(username, password) {
+  await migrateLegacyKeys();
+  const usernameNormalized = username.trim().toLowerCase();
+  const profileKey = deviceProfileKey(usernameNormalized);
+  const storedProfile = await getMeta(profileKey);
+  const useStoredDevice = Boolean(storedProfile?.deviceId) && !els.loginNewDevice.checked;
+  const device = useStoredDevice ? { device_id: storedProfile.deviceId } : { name: detectDeviceName() };
+  let data;
+  try {
+    data = await api('/login', {
+      method: 'POST',
+      auth: false,
+      body: { username, password, device }
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'INVALID_CREDENTIALS') {
+      error.message = useStoredDevice
+        ? 'Неверное имя пользователя/пароль либо сохранённое устройство недоступно. Если сервер был сброшен или устройство удалено, отметьте «Войти как новое устройство».'
+        : 'Неверное имя пользователя или пароль';
+    } else if (error instanceof ApiError && error.code === 'TOKEN_INVALID' && useStoredDevice) {
+      error.message = 'Сохранённое устройство отозвано. Отметьте «Войти как новое устройство».';
+    }
+    throw error;
+  }
+
+  const responseUserId = canonicalUuid(data.user?.id, 'user_id');
+  const responseDeviceId = canonicalUuid(data.device_id, 'device_id');
+  try {
+    assertAccessTokenIdentity(data.access_token, responseUserId, responseDeviceId);
+  } catch (error) {
+    await fetch(`${state.apiUrl}/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${data.access_token}` },
+      credentials: 'include'
+    }).catch(() => null);
+    throw error;
+  }
+  if (useStoredDevice && storedProfile?.userId && storedProfile.userId !== responseUserId) {
+    await fetch(`${state.apiUrl}/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${data.access_token}` },
+      credentials: 'include'
+    }).catch(() => null);
+    throw new Error('Сохранённая привязка устройства принадлежит другому user_id. Отметьте «Войти как новое устройство».');
+  }
+  state.user = { ...data.user, id: responseUserId };
+  state.deviceId = responseDeviceId;
+  state.deviceName = useStoredDevice && storedProfile?.deviceId === state.deviceId
+    ? storedProfile.name || detectDeviceName()
+    : detectDeviceName();
+  setAccessToken(data);
+  const profile = {
+    server: state.apiUrl,
+    usernameNormalized,
+    userId: state.user.id,
+    deviceId: state.deviceId,
+    name: state.deviceName,
+    updatedAt: Date.now()
+  };
+  await setMeta(profileKey, profile);
+  await setMeta('sessionProfile', { ...profile, user: state.user, deviceName: state.deviceName });
+  els.loginPassword.value = '';
+  els.loginNewDevice.checked = false;
+  try {
+    await ensureDeviceKey();
+    await bootstrapAuthenticated();
+  } catch (error) {
+    clearSessionMemory();
+    await deleteMeta('sessionProfile');
+    renderAuthVisibility();
+    throw error;
+  }
+}
+
+function deviceProfileKey(usernameNormalized) {
+  return `deviceProfile:${state.apiUrl}:${usernameNormalized}`;
+}
+
+async function restoreSession() {
+  await migrateLegacyKeys();
+  const profile = await getMeta('sessionProfile');
+  if (!profile?.user || !profile.deviceId || profile.server !== state.apiUrl) return;
+  try {
+    state.user = profile.user;
+    state.deviceId = canonicalUuid(profile.deviceId, 'device_id');
+    state.deviceName = profile.deviceName || profile.name || detectDeviceName();
+    await refreshAccessToken();
+    if (state.deviceId !== canonicalUuid(profile.deviceId, 'device_id')) {
+      throw new Error('Refresh вернул другое устройство');
+    }
+    await ensureDeviceKey();
+    await bootstrapAuthenticated();
+  } catch (error) {
+    clearSessionMemory();
+    renderAuthVisibility();
+    if (error instanceof ApiError && [401, 403].includes(error.status)) {
+      setNotice('Сессия истекла, войдите снова', true);
+    } else {
+      setNotice(error.message || 'Не удалось восстановить сессию', true);
+    }
+  }
+}
+
+async function ensureDeviceKey() {
+  await migrateLegacyKeys();
+  if (!state.user?.id || !state.deviceId) throw new Error('Нет активного пользователя или устройства для ключа');
+  const deviceId = canonicalUuid(state.deviceId, 'device_id');
+  state.deviceId = deviceId;
+  const devicesData = await api('/devices');
+  const devices = itemsOf(devicesData, 'items', 'devices');
+  const serverDevice = devices.find(device => (device.device_id || device.id) === deviceId);
+  if (!serverDevice) throw new Error('Текущее устройство отсутствует на сервере');
+  const entries = await keyEntriesForDevice(deviceId);
+  const publishedPubkey = serverDevice.pubkey || '';
+  const publishedFingerprint = String(serverDevice.fingerprint || '').toLowerCase();
+  if (publishedPubkey) {
+    const recalculated = await sha256HexBytes(base64ToBytes(publishedPubkey));
+    if (publishedFingerprint && publishedFingerprint !== recalculated) {
+      throw new Error('Сервер вернул fingerprint, не соответствующий SPKI устройства');
+    }
+    const matching = entries.find(entry => entry.fingerprint === recalculated && entry.spki === publishedPubkey);
+    if (!matching) {
+      throw new Error('Для опубликованного ключа этого устройства нет локального закрытого ключа. Восстановите backup или войдите как новое устройство; автоматическая замена ключа отключена.');
+    }
+    state.deviceKey = await hydrateDeviceKeyEntry(matching);
+    return;
+  }
+
+  let rawEntry = entries.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+  if (!rawEntry) {
+    rawEntry = await createDeviceKeyEntry(deviceId);
+    rawEntry.userId = state.user.id;
+    rawEntry.server = state.apiUrl;
+    await dbPut('keyVersions', rawEntry);
+  }
+  state.deviceKey = await hydrateDeviceKeyEntry(rawEntry);
+  const response = await api('/devices', {
+    method: 'POST',
+    body: { pubkey: state.deviceKey.spki }
+  });
+  if (canonicalUuid(response.device_id, 'device_id') !== deviceId) {
+    throw new Error('Сервер подтвердил публикацию ключа для другого устройства');
+  }
+  if (!response.fingerprint || response.fingerprint !== state.deviceKey.fingerprint) {
+    throw new Error('Отпечаток ключа устройства не совпал с серверным');
+  }
+}
+
+async function keyEntriesForDevice(deviceId, userId = state.user?.id, server = state.apiUrl) {
+  const normalizedDeviceId = canonicalUuid(deviceId, 'device_id');
+  const entries = await dbGetAll('keyVersions');
+  return entries.filter(entry =>
+    entry.deviceId === normalizedDeviceId &&
+    entry.userId === userId &&
+    entry.server === server &&
+    entry.spki &&
+    entry.pkcs8 &&
+    /^[0-9a-f]{64}$/.test(entry.fingerprint || '')
+  );
+}
+
+async function saveRestoredKeyEntries(entries, sourceDeviceId) {
+  let saved = 0;
+  for (const entry of entries) {
+    const scoped = {
+      ...entry,
+      server: state.apiUrl,
+      userId: state.user?.id,
+      restoredFrom: canonicalUuid(sourceDeviceId, 'source_device_id'),
+      updatedAt: Date.now()
+    };
+    if (!await dbGet('keyVersions', scoped.id)) {
+      await dbPut('keyVersions', scoped);
+      saved += 1;
+    }
+  }
+  return saved;
+}
+
+async function bootstrapAuthenticated() {
+  renderAuthVisibility();
+  renderProfile();
+  setNotice('Загрузка данных…');
+  await Promise.all([loadUsers(true), loadChats(), loadDevices(false)]);
+  void detectAdminCapabilities();
+  void refreshPushState();
+  await restorePendingMessages();
+  connectWs();
+  await syncMissingEvents();
+  setNotice('');
+}
+
+function clearSessionMemory() {
+  disconnectWs(true);
+  clearTimeout(state.refreshTimer);
+  state.accessToken = null;
+  state.tokenExpiresAt = 0;
+  state.user = null;
+  state.deviceId = null;
+  state.deviceKey = null;
+  state.users = [];
+  state.usersCursor = null;
+  state.chats = [];
+  state.activeChatId = null;
+  state.activePeerId = null;
+  state.activeMembers = [];
+  state.messages = {};
+  state.cursors = {};
+  state.hasMore = {};
+  state.plaintext = {};
+  state.fileMeta = {};
+  state.fileKeys = {};
+  state.pending.clear();
+  state.online = new Set();
+  state.lastSeq = 0;
+  state.keyWarnings = {};
+  state.devices = [];
+  state.searchMatches = [];
+  state.searchIndex = -1;
+  state.capabilities = { admin: false, auditor: false };
+}
+
+async function logout() {
+  const userId = state.user?.id;
+  const usernameNormalized = (state.user?.username || '').trim().toLowerCase();
+  const currentDeviceId = state.deviceId;
+  const knownDeviceIds = new Set(state.devices.map(device => device.device_id || device.id).filter(Boolean));
+  try {
+    if (state.accessToken) await api('/logout', { method: 'POST', retry: false });
+  } catch {
+    // Серверную сессию нельзя отозвать при отсутствии связи; локальный выход всё равно выполняется.
+  }
+  const deleteKeys = els.deleteKeysOnLogout.checked;
+  clearSessionMemory();
+  await deleteMeta('sessionProfile');
+  if (deleteKeys) {
+    for (const entry of await dbGetAll('keyVersions')) {
+      if (entry.deviceId === currentDeviceId || entry.userId === userId || knownDeviceIds.has(entry.deviceId)) {
+        await dbDelete('keyVersions', entry.id);
+      }
+    }
+    await deleteMeta('device');
+    if (usernameNormalized) await deleteMeta(deviceProfileKey(usernameNormalized));
+  }
+  renderAuthVisibility();
+  setNotice('Сессия завершена');
+}
+
+function renderAuthVisibility() {
+  const authenticated = Boolean(state.accessToken && state.user);
+  els.authView.hidden = authenticated;
+  els.appView.hidden = !authenticated;
+  if (!authenticated) els.appView.classList.remove('chat-open');
+}
+
+function renderProfile() {
+  if (!state.user) return;
+  els.currentUsername.textContent = state.user.username || state.user.id;
+  els.currentDevice.textContent = `${state.deviceName || 'Устройство'} · ${String(state.deviceId).slice(0, 8)}`;
+  els.userAvatar.textContent = (state.user.username || 'A').slice(0, 1).toUpperCase();
+}
+
+function setSideView(view) {
+  state.sideView = view;
+  document.querySelectorAll('.side-tab').forEach(button => button.classList.toggle('active', button.dataset.side === view));
+  for (const panel of ['chats', 'users', 'devices', 'settings', 'admin']) {
+    els[`${panel}Panel`].hidden = panel !== view;
+  }
+  if (view === 'devices') void loadDevices(false);
+  if (view === 'admin') void loadAdminUsers(false);
+}
+
+async function searchUsers() {
+  state.usersQuery = els.userSearch.value.trim();
+  await loadUsers(true).catch(showError);
+}
+
+async function loadUsers(reset = true) {
+  if (!state.accessToken) return;
+  if (reset) {
+    state.users = [];
+    state.usersCursor = null;
+  }
+  const query = new URLSearchParams({ limit: '50' });
+  if (state.usersQuery) query.set('q', state.usersQuery);
+  if (!reset && state.usersCursor) query.set('cursor', state.usersCursor);
+  const data = await api(`/users?${query}`);
+  const items = itemsOf(data, 'items', 'users').filter(user => user.id !== state.user?.id);
+  state.users = reset ? items : [...state.users, ...items.filter(item => !state.users.some(existing => existing.id === item.id))];
+  state.usersCursor = data.next_cursor || null;
+  els.moreUsersButton.hidden = !state.usersCursor;
+  renderUsers();
+}
+
+function renderUsers() {
+  els.userList.replaceChildren();
+  if (!state.users.length) {
+    els.userList.append(node('div', 'empty-state', 'Пользователи не найдены'));
+    return;
+  }
+  for (const user of state.users) {
+    const online = state.online.size ? state.online.has(user.id) : Boolean(user.online);
+    const card = node('button', 'item-card');
+    card.type = 'button';
+    const title = node('div', 'item-title');
+    title.append(node('span', `presence${online ? ' online' : ''}`, user.username));
+    const subtitle = node('div', 'item-subtitle', `${online ? 'online' : 'offline'} · ${String(user.id).slice(0, 8)}`);
+    card.append(title, subtitle);
+    card.addEventListener('click', () => void openDirectChat(user));
+    els.userList.append(card);
+  }
+}
+
+function normalizeChat(raw) {
+  const members = itemsOf(raw?.members, 'items').map(normalizeMember).filter(member => member.user_id);
+  const id = raw.chat_id || raw.id;
+  return {
+    id: id ? canonicalChatId(id) : null,
+    type: raw.type || (raw.title || raw.name ? 'group' : 'direct'),
+    title: raw.title || raw.name || '',
+    unread_count: Number(raw.unread_count || 0),
+    notifications_muted: Boolean(raw.notifications_muted || raw.muted),
+    members,
+    peer_id: raw.peer_id || raw.peer || members.find(member => member.user_id !== state.user?.id)?.user_id || null,
+    serverExists: raw?.serverExists !== false,
+    raw
+  };
+}
+
+function normalizeMember(raw) {
+  const userId = raw.user_id || raw.id || raw.user?.id;
+  return {
+    user_id: userId ? canonicalUuid(userId, 'user_id') : null,
+    username: raw.username || raw.user?.username || '',
+    role: raw.role || 'member',
+    active: raw.active !== false && !raw.left_at
+  };
+}
+
+function upsertChat(chat) {
+  if (!chat?.id) return;
+  const index = state.chats.findIndex(item => item.id === chat.id);
+  if (index >= 0) state.chats[index] = { ...state.chats[index], ...chat };
+  else state.chats.unshift(chat);
+}
+
+async function loadChats() {
+  const data = await api('/chats');
+  const previous = new Map(state.chats.map(chat => [chat.id, chat]));
+  state.chats = itemsOf(data, 'items', 'chats').map(raw => {
+    const chat = normalizeChat(raw);
+    const old = previous.get(chat.id);
+    if (old) {
+      if (!chat.peer_id) chat.peer_id = old.peer_id;
+      if (!chat.members.length && old.members?.length) chat.members = old.members;
+      if (!chat.title && old.title) chat.title = old.title;
+    }
+    return chat;
+  }).filter(chat => chat.id);
+  renderChats();
+  updateDocumentTitle();
+}
+
+function renderChats() {
+  els.chatList.replaceChildren();
+  if (!state.chats.length) {
+    els.chatList.append(node('div', 'empty-state', 'Чатов пока нет. Выберите пользователя во вкладке «Люди».'));
+    return;
+  }
+  for (const chat of state.chats) {
+    const card = node('button', `item-card${chat.id === state.activeChatId ? ' active' : ''}`);
+    card.type = 'button';
+    const title = node('div', 'item-title');
+    title.append(node('span', '', chatDisplayName(chat)));
+    if (chat.unread_count > 0) {
+      const badge = node('span', 'badge', String(chat.unread_count));
+      title.append(badge);
+    }
+    const subtitle = node('div', 'item-subtitle', `${chat.type === 'group' ? 'Группа' : 'Личный чат'}${chat.notifications_muted ? ' · без звука' : ''}`);
+    card.append(title, subtitle);
+    card.addEventListener('click', () => void selectChat(chat.id));
+    els.chatList.append(card);
+  }
+}
+
+function chatDisplayName(chat) {
+  if (!chat) return 'Выберите чат';
+  if (chat.type === 'group') return chat.title || 'Группа';
+  const peer = state.users.find(user => user.id === chat.peer_id);
+  return peer?.username || chat.title || `Личный чат ${String(chat.id).slice(0, 8)}`;
+}
+
+function activeChat() {
+  return state.chats.find(chat => chat.id === state.activeChatId) || null;
+}
+
+async function loadChatDetail(chatId) {
+  const normalizedChatId = canonicalChatId(chatId);
+  const raw = await api(`/chats/${encodeURIComponent(normalizedChatId)}`);
+  const detail = normalizeChat({ ...raw, serverExists: true });
+  const existing = state.chats.find(chat => chat.id === normalizedChatId);
+  if (!detail.title && existing?.title) detail.title = existing.title;
+  if (detail.type === 'direct') {
+    detail.peer_id = detail.members.find(member => member.user_id !== state.user?.id)?.user_id || existing?.peer_id || null;
+    if (detail.peer_id && await directChatId(state.user.id, detail.peer_id) !== detail.id) {
+      throw new Error('Сервер вернул direct chat id, не соответствующий участникам чата');
+    }
+  }
+  upsertChat({ ...(existing || {}), ...detail, serverExists: true });
+  if (state.activeChatId === normalizedChatId) {
+    state.activeMembers = detail.members;
+    if (detail.type === 'direct') state.activePeerId = detail.peer_id;
+  }
+  return detail;
+}
+
+async function refreshChatDetail(chat) {
+  try {
+    return await loadChatDetail(chat.id);
+  } catch (error) {
+    if (chat.type === 'direct' && error instanceof ApiError && error.status === 404) {
+      chat.serverExists = false;
+      upsertChat(chat);
+      return chat;
+    }
+    throw error;
+  }
+}
+
+async function openDirectChat(user) {
+  const chatId = await directChatId(state.user.id, user.id);
+  const existing = state.chats.find(item => item.id === chatId);
+  upsertChat({
+    id: chatId,
+    type: 'direct',
+    title: user.username,
+    peer_id: user.id,
+    unread_count: existing?.unread_count || 0,
+    notifications_muted: Boolean(existing?.notifications_muted),
+    members: existing?.members || [],
+    serverExists: existing?.serverExists === true
+  });
+  state.activePeerId = user.id;
+  renderChats();
+  await selectChat(chatId);
+}
+
+async function resolveDirectPeer(chat) {
+  if (chat.peer_id) return chat.peer_id;
+  const memberPeer = chat.members?.find(member => member.user_id !== state.user.id)?.user_id;
+  if (memberPeer) {
+    chat.peer_id = memberPeer;
+    return memberPeer;
+  }
+  const directInMemory = await findDirectPeerInUsers(chat, state.users);
+  if (directInMemory) return directInMemory;
+  let cursor = null;
+  for (let page = 0; page < 20; page += 1) {
+    const query = new URLSearchParams({ limit: '50' });
+    if (cursor) query.set('cursor', cursor);
+    const data = await api(`/users?${query}`);
+    const users = itemsOf(data, 'items', 'users').filter(user => user.id !== state.user?.id);
+    for (const user of users) if (!state.users.some(existing => existing.id === user.id)) state.users.push(user);
+    const found = await findDirectPeerInUsers(chat, users);
+    if (found) {
+      renderUsers();
+      return found;
+    }
+    cursor = data.next_cursor || null;
+    if (!cursor) break;
+  }
+  return null;
+}
+
+async function findDirectPeerInUsers(chat, users) {
+  for (const user of users) {
+    if (await directChatId(state.user.id, user.id) === chat.id) {
+      chat.peer_id = user.id;
+      return user.id;
+    }
+  }
+  return null;
+}
+
+async function selectChat(chatId) {
+  state.activeChatId = chatId;
+  els.appView.classList.add('chat-open');
+  renderChats();
+  renderChatHeader();
+  renderMessages();
+  const chat = activeChat();
+  if (!chat) return;
+  try {
+    if (chat.type === 'group') await loadGroupDetail(chat.id);
+    else {
+      const detail = await refreshChatDetail(chat);
+      state.activePeerId = detail.peer_id || await resolveDirectPeer(detail);
+    }
+    renderChats();
+    await loadHistory(chat, true);
+    renderChatHeader();
+    renderMessages(true);
+    markActiveChatRead();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function closeChatView() {
+  state.activeChatId = null;
+  els.appView.classList.remove('chat-open');
+  renderChats();
+  renderChatHeader();
+  renderMessages();
+}
+
+async function loadGroupDetail(chatId) {
+  const normalizedChatId = canonicalChatId(chatId);
+  const data = await api(`/groups/${encodeURIComponent(normalizedChatId)}`);
+  const rawGroup = data.group || data.chat || data;
+  const members = itemsOf(rawGroup.members, 'members', 'items').map(normalizeMember).filter(member => member.user_id && member.active);
+  for (const member of members) {
+    if (!member.username) member.username = state.users.find(user => user.id === member.user_id)?.username || '';
+    if (member.user_id === state.user?.id && !member.username) member.username = state.user.username || '';
+  }
+  const existing = state.chats.find(item => item.id === normalizedChatId);
+  const detail = normalizeChat({
+    ...rawGroup,
+    id: rawGroup.id || rawGroup.chat_id || normalizedChatId,
+    type: 'group',
+    serverExists: true
+  });
+  detail.title = rawGroup.title || rawGroup.name || detail.title;
+  detail.members = members;
+  if (existing) {
+    if (rawGroup.unread_count === undefined) detail.unread_count = existing.unread_count;
+    if (rawGroup.notifications_muted === undefined && rawGroup.muted === undefined) detail.notifications_muted = existing.notifications_muted;
+  }
+  upsertChat({ ...(existing || {}), ...detail, serverExists: true });
+  if (state.activeChatId === normalizedChatId) state.activeMembers = members;
+  return members;
+}
+
+async function loadHistory(chat, initial = false) {
+  const params = new URLSearchParams({ limit: '50' });
+  const directPeerId = chat.type === 'direct'
+    ? chat.peer_id || (chat.id === state.activeChatId ? state.activePeerId : null)
+    : null;
+  if (directPeerId) params.set('to', directPeerId);
+  else params.set('chat_id', chat.id);
+  if (!initial && state.cursors[chat.id]) params.set('before', state.cursors[chat.id]);
+  let data;
+  try {
+    data = await api(`/history?${params}`);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) data = { items: [], next_cursor: null };
+    else throw error;
+  }
+  const messages = itemsOf(data, 'items', 'messages').map(item => {
+    const normalized = normalizeMessage(item);
+    if (!normalized.chat_id) normalized.chat_id = chat.id;
+    return normalized;
+  });
+  mergeMessages(chat.id, messages);
+  state.cursors[chat.id] = data.next_cursor || null;
+  state.hasMore[chat.id] = Boolean(data.next_cursor);
+  await decryptMessages(messages);
+}
+
+function normalizeMessage(raw) {
+  return {
+    ...raw,
+    id: raw.id || raw.message_id,
+    chat_id: raw.chat_id,
+    sender_id: raw.sender_id || raw.sender,
+    sender_device_id: raw.sender_device_id || raw.sender_device,
+    created_at: raw.created_at || Date.now(),
+    available: raw.available !== false,
+    status: raw.status || 'sent'
+  };
+}
+
+function mergeMessages(chatId, messages) {
+  const list = state.messages[chatId] || (state.messages[chatId] = []);
+  for (const message of messages) {
+    if (!message.id) continue;
+    const index = list.findIndex(item => item.id === message.id ||
+      (message.client_msg_id && item.client_msg_id === message.client_msg_id && item.sender_device_id === message.sender_device_id));
+    if (index >= 0) list[index] = { ...list[index], ...message, pending: false };
+    else list.push(message);
+  }
+  list.sort((a, b) => (a.created_at - b.created_at) || ((a.seq || 0) - (b.seq || 0)));
+}
+
+function renderChatHeader() {
+  const chat = activeChat();
+  if (!chat) {
+    els.chatTitle.textContent = 'Выберите чат';
+    els.chatMeta.textContent = '';
+    els.chatFingerprint.textContent = '';
+    els.muteChatButton.disabled = true;
+    els.groupInfoButton.disabled = true;
+    return;
+  }
+  els.chatTitle.textContent = chatDisplayName(chat);
+  const members = chat.type === 'group' ? ` · участников: ${(chat.members || []).length || '—'}` : '';
+  const peerId = state.activePeerId || chat.peer_id;
+  const presence = chat.type === 'direct' && peerId ? ` · ${state.online.has(peerId) ? 'online' : 'offline'}` : '';
+  els.chatMeta.textContent = `${chat.type === 'group' ? 'Групповой чат' : 'Личный чат'}${members}${presence} · id ${String(chat.id).slice(0, 12)}`;
+  els.muteChatButton.disabled = false;
+  els.muteChatButton.textContent = chat.notifications_muted ? 'Включить звук' : 'Без звука';
+  els.groupInfoButton.disabled = chat.type !== 'group';
+  renderFingerprint(chat);
+  renderKeyWarning();
+}
+
+async function renderFingerprint(chat) {
+  els.chatFingerprint.textContent = '';
+  if (chat.type !== 'direct') return;
+  const peerId = state.activePeerId || chat.peer_id;
+  if (!peerId) return;
+  try {
+    const keys = await fetchUserKeys(peerId);
+    const warnings = keys
+      .filter(device => device.changed || device.pendingApproval)
+      .map(device => ({
+        userId: peerId,
+        deviceId: device.device_id,
+        fingerprint: device.fingerprint,
+        kind: device.changed ? 'changed' : 'new-device'
+      }));
+    if (warnings.length) state.keyWarnings[chat.id] = warnings;
+    else delete state.keyWarnings[chat.id];
+    renderKeyWarning();
+    els.chatFingerprint.textContent = keys.length
+      ? `Отпечатки: ${keys.map(key => formatFingerprint(key.fingerprint)).join(' · ')}`
+      : 'У собеседника пока нет активных ключей';
+  } catch {
+    els.chatFingerprint.textContent = 'Не удалось загрузить отпечаток ключа';
+  }
+}
+
+function renderMessages(scrollToEnd = false) {
+  const chat = activeChat();
+  const box = els.messages;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 100;
+  box.replaceChildren();
+  els.sendButton.disabled = !chat;
+  if (!chat) {
+    box.append(node('div', 'empty-state', 'Выберите чат или пользователя'));
+    return;
+  }
+  if (state.hasMore[chat.id]) {
+    const loadMore = makeButton('Загрузить более старые сообщения', () => void loadOlderMessages(), 'load-more');
+    box.append(loadMore);
+  }
+  const list = state.messages[chat.id] || [];
+  if (!list.length) box.append(node('div', 'empty-state', 'Сообщений пока нет'));
+  for (const message of list) box.append(renderMessage(message));
+  if (scrollToEnd || nearBottom) box.scrollTop = box.scrollHeight;
+  updateComposer();
+}
+
+function renderMessage(message) {
+  const own = message.sender_id === state.user?.id || message.localOwn;
+  const classes = ['message'];
+  if (own) classes.push('own');
+  if (message.pending) classes.push('pending');
+  if (message.failed) classes.push('failed');
+  const item = node('article', classes.join(' '));
+  item.dataset.messageId = message.id || message.client_msg_id;
+  const sender = own ? 'Вы' : usernameById(message.sender_id);
+  item.append(node('div', 'message-meta', `${sender} · ${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`));
+  const text = state.plaintext[message.id] || message.localPlaintext ||
+    (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
+  const body = node('div', 'message-text', text);
+  item.append(body);
+  if (message.type === 'file' && state.fileMeta[message.id]) {
+    item.append(makeButton('Скачать файл', () => void downloadFile(message), 'file-download'));
+  }
+  if (own) {
+    const status = message.pending ? 'pending' : message.failed ? 'failed' : (message.status || 'sent');
+    item.append(node('div', 'message-status', status));
+    if (message.failed) {
+      item.append(makeButton('Повторить отправку', () => void retryFailedPending(message.client_msg_id || message.id), 'retry-message'));
+    }
+  }
+  return item;
+}
+
+function usernameById(userId) {
+  if (userId === state.user?.id) return 'Вы';
+  return state.users.find(user => user.id === userId)?.username ||
+    state.activeMembers.find(member => member.user_id === userId)?.username ||
+    String(userId || '').slice(0, 8);
+}
+
+async function decryptMessages(messages) {
+  await Promise.all(messages.map(message => decryptMessage(message).catch(() => null)));
+}
+
+async function decryptMessage(message) {
+  if (!message?.id || state.plaintext[message.id] || message.available === false || !message.key) return;
+  try {
+    const entries = await decryptionKeyEntries();
+    const decrypted = await decryptMessageWithKeys(message, entries);
+    await applyDecodedMessage(message, decrypted.payload);
+  } catch (error) {
+    console.warn('Не удалось расшифровать сообщение', message.id, error.message);
+    state.plaintext[message.id] = DECRYPTION_FAILURE_TEXT;
+  }
+}
+
+async function decryptionKeyEntries() {
+  const entries = [];
+  const seen = new Set();
+  if (state.deviceKey?.deviceId === state.deviceId) {
+    entries.push(state.deviceKey);
+    seen.add(state.deviceKey.fingerprint);
+  }
+  for (const rawEntry of await keyEntriesForDevice(state.deviceId)) {
+    if (seen.has(rawEntry.fingerprint)) continue;
+    entries.push(await hydrateDeviceKeyEntry(rawEntry));
+    seen.add(rawEntry.fingerprint);
+  }
+  return entries;
+}
+
+async function decryptMessageWithKeys(message, entries) {
+  if (!entries.length) throw new Error('Нет закрытых ключей текущего устройства');
+  let rawMessageKey = null;
+  for (const entry of entries) {
+    try {
+      rawMessageKey = await unwrapAesKeyBytes(message.key, entry.privateKey);
+      break;
+    } catch {
+      // Для старых версий ключа того же device_id пробуем следующую локальную пару.
+    }
+  }
+  if (!rawMessageKey) throw new Error('RSA-OAEP конверт не снят ни одним ключом текущего устройства');
+  const messageKey = await importAesKeyBytes(rawMessageKey);
+  const plaintextBytes = await decryptBytes(
+    messageKey,
+    message.data,
+    message.iv,
+    additionalData(message.chat_id, message.client_msg_id, message.sender_device_id)
+  );
+  return {
+    payload: decodeMessagePayload(plaintextBytes, message.type),
+    rawMessageKey,
+    messageKey
+  };
+}
+
+function textCacheEntry(message, text) {
+  return {
+    id: `${state.apiUrl}|${state.user?.id}|${state.deviceId}|${message.id}`,
+    server: state.apiUrl,
+    userId: state.user?.id,
+    deviceId: state.deviceId,
+    messageId: message.id,
+    chatId: message.chat_id,
+    text,
+    createdAt: message.created_at
+  };
+}
+
+async function applyDecodedMessage(message, payload) {
+  if (payload.kind === 'file') {
+    state.fileMeta[message.id] = payload;
+    state.fileKeys[message.id] = await importAesKeyBytes(base64ToBytes(payload.file_key));
+    state.plaintext[message.id] = `Файл: ${payload.name} (${formatBytes(payload.size)})`;
+    await dbPut('texts', textCacheEntry(message, payload.name));
+    return;
+  }
+  state.plaintext[message.id] = payload.text;
+  await dbPut('texts', textCacheEntry(message, payload.text));
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes || 0);
+  if (value > 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} МБ`;
+  if (value > 1024) return `${(value / 1024).toFixed(1)} КБ`;
+  return `${value} Б`;
+}
+
+async function maybeLoadOlder() {
+  if (els.messages.scrollTop > 40) return;
+  await loadOlderMessages();
+}
+
+async function loadOlderMessages() {
+  const chat = activeChat();
+  if (!chat || !state.hasMore[chat.id] || els.messages.dataset.loadingOlder) return;
+  els.messages.dataset.loadingOlder = '1';
+  try {
+    const oldHeight = els.messages.scrollHeight;
+    await loadHistory(chat, false);
+    renderMessages();
+    els.messages.scrollTop = els.messages.scrollHeight - oldHeight;
+  } catch (error) {
+    showError(error);
+  } finally {
+    delete els.messages.dataset.loadingOlder;
+  }
+}
+
+function trustIdFor(userId, deviceId) {
+  if (!state.user?.id || !state.deviceId) throw new Error('Нет активного владельца доверенных ключей');
+  return `${state.apiUrl}|${state.user.id}|${state.deviceId}|${canonicalUuid(userId, 'user_id')}|${canonicalUuid(deviceId, 'device_id')}`;
+}
+
+async function fetchUserKeys(userId, force = false) {
+  const normalizedUserId = canonicalUuid(userId, 'user_id');
+  const data = await api(`/users/${encodeURIComponent(normalizedUserId)}/keys`);
+  if (!data.user_id || canonicalUuid(data.user_id, 'user_id') !== normalizedUserId) {
+    throw new Error('Сервер вернул ключи другого пользователя');
+  }
+  const trustPrefix = `${state.apiUrl}|${state.user?.id}|${state.deviceId}|${normalizedUserId}|`;
+  const existingUserTrusts = (await dbGetAll('trust')).filter(entry => String(entry.id || '').startsWith(trustPrefix));
+  const hadTrustedKeysBefore = existingUserTrusts.some(entry => !entry.pendingApproval);
+  const devices = itemsOf(data, 'devices', 'items').filter(device => (device.device_id || device.deviceId) && device.pubkey);
+  const result = [];
+  for (const device of devices) {
+    const deviceId = canonicalUuid(device.device_id || device.deviceId, 'device_id');
+    const spkiBytes = base64ToBytes(device.pubkey);
+    const fingerprint = await sha256HexBytes(spkiBytes);
+    if (device.fingerprint && String(device.fingerprint).toLowerCase() !== fingerprint) {
+      throw new Error('Сервер вернул fingerprint, не соответствующий публичному ключу');
+    }
+    const trustId = trustIdFor(normalizedUserId, deviceId);
+    const trusted = await dbGet('trust', trustId);
+    const requiresApproval = !trusted && hadTrustedKeysBefore;
+    if (!trusted) {
+      await dbPut('trust', {
+        id: trustId,
+        server: state.apiUrl,
+        ownerUserId: state.user.id,
+        ownerDeviceId: state.deviceId,
+        userId: normalizedUserId,
+        deviceId,
+        fingerprint,
+        firstSeenAt: Date.now(),
+        pendingApproval: requiresApproval,
+        tofu: !requiresApproval
+      });
+    }
+    result.push({
+      ...device,
+      device_id: deviceId,
+      user_id: normalizedUserId,
+      fingerprint,
+      changed: trusted && trusted.fingerprint !== fingerprint,
+      newlySeen: !trusted,
+      pendingApproval: trusted ? Boolean(trusted.pendingApproval) : requiresApproval,
+      publicKey: await importPublicKey(device.pubkey)
+    });
+  }
+  return result;
+}
+
+async function trustedDevicesForUsers(userIds) {
+  const allDevices = [];
+  const warnings = [];
+  const withoutKeys = [];
+  for (const userId of [...new Set(userIds.map(id => canonicalUuid(id, 'user_id')))]) {
+    const devices = await fetchUserKeys(userId, true);
+    if (!devices.length) withoutKeys.push(userId);
+    if (userId === state.user.id) {
+      const currentPublished = devices.find(device => device.device_id === state.deviceId);
+      if (currentPublished && state.deviceKey?.fingerprint && currentPublished.fingerprint !== state.deviceKey.fingerprint) {
+        throw new Error('Опубликованный ключ текущего устройства не совпадает с локальным закрытым ключом. Отправка остановлена; восстановите backup или выполните вход заново.');
+      }
+    }
+    for (const device of devices) {
+      if (device.changed || device.pendingApproval) {
+        warnings.push({
+          userId,
+          deviceId: device.device_id,
+          fingerprint: device.fingerprint,
+          kind: device.changed ? 'changed' : 'new-device'
+        });
+      } else allDevices.push(device);
+    }
+  }
+  if (warnings.length) {
+    const error = new Error('Ключ или список устройств собеседника изменился. Отправка заблокирована до подтверждения.');
+    error.keyWarnings = warnings;
+    throw error;
+  }
+  if (withoutKeys.length) {
+    throw new Error('У одного или нескольких участников нет активных опубликованных ключей. Отправка остановлена, чтобы не создать нечитаемое сообщение.');
+  }
+  if (!allDevices.some(device => device.user_id === state.user.id && device.device_id === state.deviceId)) {
+    throw new Error('Текущее устройство отсутствует среди опубликованных ключей отправителя');
+  }
+  return allDevices;
+}
+
+async function participantIdsForChat(chat) {
+  if (chat.type === 'group') {
+    const members = await loadGroupDetail(chat.id);
+    return members.filter(member => member.active !== false).map(member => member.user_id);
+  }
+  const peerId = chat.peer_id ||
+    (chat.id === state.activeChatId ? state.activePeerId : null) ||
+    await resolveDirectPeer(chat);
+  if (!peerId) throw new Error('Не удалось определить собеседника личного чата');
+  return [state.user.id, peerId];
+}
+
+async function prepareEncryptedMessage(chat, plaintextBytes, type, mentions = [], fixedClientMsgId = null) {
+  if (!['text', 'file'].includes(type)) throw new Error('Внутренний type сообщения должен быть text или file');
+  const clientMsgId = canonicalUuid(fixedClientMsgId || randomId(), 'client_msg_id');
+  const chatId = canonicalChatId(chat.id);
+  const senderDeviceId = canonicalUuid(state.deviceId, 'device_id');
+  const participantIds = await participantIdsForChat(chat);
+  let directPeerId = null;
+  if (chat.type === 'direct') {
+    directPeerId = participantIds.find(userId => userId !== state.user?.id) || null;
+    if (!directPeerId) throw new Error('Не удалось определить собеседника личного чата');
+    if (await directChatId(state.user.id, directPeerId) !== chatId) {
+      throw new Error('Direct chat id не соответствует формуле SHA-256 для участников. Отправка остановлена.');
+    }
+  }
+  const devices = await trustedDevicesForUsers(participantIds);
+  if (!devices.length) throw new Error('Нет активных устройств для шифрования сообщения');
+  const aad = additionalData(chatId, clientMsgId, senderDeviceId);
+  const encrypted = await encryptBytes(plaintextBytes, aad);
+  const keys = await wrapAesKeyForDevices(encrypted.key, devices);
+  const payload = {
+    client_msg_id: clientMsgId,
+    type,
+    data: encrypted.data,
+    iv: encrypted.iv,
+    keys,
+    mentions: mentions || []
+  };
+  if (chat.type === 'direct') payload.to = canonicalUuid(directPeerId, 'user_id');
+  else payload.chat_id = chatId;
+  return { clientMsgId, payload, key: encrypted.key };
+}
+
+async function persistPending(pending) {
+  state.pending.set(pending.clientMsgId, pending);
+  await dbPut('pending', pending);
+}
+
+async function queueMessage(chat, payload, plaintext, type, extra = {}) {
+  const pending = {
+    clientMsgId: payload.client_msg_id,
+    userId: state.user?.id,
+    deviceId: state.deviceId,
+    chatId: chat.id,
+    payload,
+    plaintext,
+    type,
+    server: state.apiUrl,
+    createdAt: Date.now(),
+    status: 'pending',
+    requestId: null,
+    ...extra
+  };
+  await persistPending(pending);
+  upsertLocalPending(pending);
+  renderMessages(true);
+  sendPendingMessage(pending);
+}
+
+function upsertLocalPending(pending) {
+  mergeMessages(pending.chatId, [{
+    id: pending.clientMsgId,
+    chat_id: pending.chatId,
+    sender_id: state.user.id,
+    sender_device_id: state.deviceId,
+    client_msg_id: pending.clientMsgId,
+    type: pending.type,
+    created_at: pending.createdAt,
+    status: 'sent',
+    pending: pending.status !== 'failed',
+    failed: pending.status === 'failed',
+    localOwn: true,
+    localPlaintext: pending.plaintext
+  }]);
+}
+
+function updateLocalPendingMessage(pending) {
+  const list = state.messages[pending.chatId] || [];
+  const local = list.find(item => item.id === pending.clientMsgId || item.client_msg_id === pending.clientMsgId);
+  if (!local) return;
+  local.pending = pending.status !== 'failed';
+  local.failed = pending.status === 'failed';
+}
+
+async function markPendingFailed(pending, failureKind) {
+  pending.status = 'failed';
+  pending.failureKind = failureKind;
+  updateLocalPendingMessage(pending);
+  await dbPut('pending', pending);
+  if (pending.chatId === state.activeChatId) renderMessages();
+}
+
+async function markPendingRetrying(pending) {
+  pending.status = 'pending';
+  delete pending.failureKind;
+  updateLocalPendingMessage(pending);
+  await dbPut('pending', pending);
+  if (pending.chatId === state.activeChatId) renderMessages(true);
+}
+
+async function retryFailedPending(clientMsgId) {
+  const pending = state.pending.get(clientMsgId);
+  if (!pending || pending.status !== 'failed') return;
+  const failureKind = pending.failureKind;
+  await markPendingRetrying(pending);
+  if (pending.draft || !pending.payload || failureKind !== 'transport') {
+    if (pending.draft || !pending.payload) sendPendingMessage(pending);
+    else await retryPendingAfterKeyMismatch(pending);
+    return;
+  }
+  sendPendingMessage(pending);
+}
+
+function sendPendingMessage(pending) {
+  if (!state.wsAuthenticated || pending.status === 'failed') return;
+  if (pending.requestId && pending.wsConnectionId === state.wsConnectionId) return;
+  if (pending.draft || !pending.payload) {
+    void materializePendingDraft(pending);
+    return;
+  }
+  try {
+    pending.requestId = sendWs('message', pending.payload);
+    pending.wsConnectionId = state.wsConnectionId;
+    pending.status = 'pending';
+    void dbPut('pending', pending);
+  } catch {
+    pending.requestId = null;
+    void markPendingFailed(pending, 'transport');
+  }
+}
+
+async function materializePendingDraft(pending) {
+  if (pending.materializing) return;
+  pending.materializing = true;
+  try {
+    const chat = state.chats.find(item => item.id === pending.chatId);
+    if (!chat) throw new Error('Чат для отложенного сообщения не найден');
+    if (pending.deviceId !== state.deviceId) throw new Error('Отложенное сообщение принадлежит другому устройству');
+    const prepared = await prepareEncryptedMessage(
+      chat,
+      encodeTextPayload(pending.plaintext),
+      pending.type,
+      mentionsFromText(pending.plaintext, chat),
+      pending.clientMsgId
+    );
+    prepared.payload.client_msg_id = pending.clientMsgId;
+    pending.payload = prepared.payload;
+    pending.draft = false;
+    await dbPut('pending', pending);
+    sendPendingMessage(pending);
+  } catch (error) {
+    await markPendingFailed(pending, 'prepare');
+    showError(error);
+  } finally {
+    pending.materializing = false;
+  }
+}
+
+function isOfflineLikeError(error) {
+  return error instanceof TypeError || (error instanceof ApiError && [502, 503, 504].includes(error.status));
+}
+
+async function queueDraftMessage(chat, plaintext, type = 'text', extra = {}) {
+  const pending = {
+    clientMsgId: randomId(),
+    userId: state.user?.id,
+    deviceId: state.deviceId,
+    chatId: chat.id,
+    draft: true,
+    offlineDraft: true,
+    payload: null,
+    plaintext,
+    type,
+    server: state.apiUrl,
+    createdAt: Date.now(),
+    status: 'pending',
+    requestId: null,
+    ...extra
+  };
+  await persistPending(pending);
+  upsertLocalPending(pending);
+  renderMessages(true);
+  setNotice('Нет соединения. Сообщение сохранено локально и будет отправлено автоматически.');
+}
+
+async function restorePendingMessages() {
+  const records = await dbGetAll('pending');
+  for (const record of records) {
+    if (record.userId && record.userId !== state.user?.id) continue;
+    if (record.server && record.server !== state.apiUrl) continue;
+    if (!record.userId || !record.deviceId) continue;
+    if (record.deviceId !== state.deviceId) continue;
+    state.pending.set(record.clientMsgId, record);
+    upsertLocalPending(record);
+  }
+}
+
+async function sendPendingMessages() {
+  for (const pending of [...state.pending.values()]) {
+    if (pending.status === 'failed') continue;
+    if (pending.requestId && pending.wsConnectionId !== state.wsConnectionId) {
+      const alreadySaved = await reconcilePendingBeforeResend(pending);
+      if (alreadySaved) continue;
+    }
+    sendPendingMessage(pending);
+  }
+}
+
+async function reconcilePendingBeforeResend(pending) {
+  const chat = state.chats.find(item => item.id === pending.chatId);
+  if (!chat) return false;
+  try {
+    const saved = await findPendingInHistory(chat, pending);
+    if (!saved) return false;
+    state.pending.delete(pending.clientMsgId);
+    await dbDelete('pending', pending.clientMsgId);
+    mergeMessages(chat.id, [saved]);
+    if (!state.plaintext[saved.id]) state.plaintext[saved.id] = pending.plaintext;
+    await decryptMessage(saved);
+    chat.serverExists = true;
+    if (chat.id === state.activeChatId) renderMessages(true);
+    return true;
+  } catch (error) {
+    console.warn('Не удалось проверить историю перед повтором сообщения', error.message);
+    return false;
+  }
+}
+
+function mentionsFromText(text, chat) {
+  if (chat.type !== 'group') return [];
+  const result = [];
+  for (const member of chat.members || []) {
+    const username = member.username || state.users.find(user => user.id === member.user_id)?.username;
+    if (username && text.includes(`@${username}`)) result.push(member.user_id);
+  }
+  return [...new Set(result)];
+}
+
+async function sendCurrentMessage(event) {
+  event.preventDefault();
+  const chat = activeChat();
+  const text = els.messageInput.value;
+  if (!chat || !text.trim()) return;
+  if ([...text].length > MAX_MESSAGE_CHARS) {
+    setNotice('Сообщение слишком длинное для текстового формата. Отправьте его как файл.', true);
+    return;
+  }
+  try {
+    const plaintextBytes = encodeTextPayload(text);
+    const prepared = await prepareEncryptedMessage(chat, plaintextBytes, 'text', mentionsFromText(text, chat));
+    await queueMessage(chat, prepared.payload, text, 'text');
+    els.messageInput.value = '';
+    updateComposer();
+  } catch (error) {
+    if (isOfflineLikeError(error)) {
+      await queueDraftMessage(chat, text, 'text');
+      els.messageInput.value = '';
+      updateComposer();
+      return;
+    }
+    handleEncryptionOrSendError(error, chat);
+  }
+}
+
+function handleEncryptionOrSendError(error, chat) {
+  if (error.keyWarnings) {
+    state.keyWarnings[chat.id] = error.keyWarnings;
+    renderKeyWarning();
+    console.warn(error.message);
+    setNotice(error.message, true);
+    return;
+  }
+  showError(error);
+}
+
+function updateComposer() {
+  const length = [...els.messageInput.value].length;
+  els.charCounter.textContent = `${length}/${MAX_MESSAGE_CHARS}`;
+  els.charCounter.classList.toggle('error-text', length > MAX_MESSAGE_CHARS);
+  els.convertLongButton.hidden = length <= MAX_MESSAGE_CHARS;
+}
+
+async function sendLongTextAsFile() {
+  const text = els.messageInput.value;
+  if (!text) return;
+  const file = new File([text], `message-${new Date().toISOString().slice(0, 19)}.txt`, { type: 'text/plain' });
+  await sendEncryptedFile(file);
+  els.messageInput.value = '';
+  updateComposer();
+}
+
+async function sendSelectedFile() {
+  const file = els.fileInput.files?.[0];
+  els.fileInput.value = '';
+  if (file) await sendEncryptedFile(file);
+}
+
+function safeAttachmentName(name) {
+  const cleaned = String(name || 'file').split(/[\\/]/).pop().trim() || 'file';
+  return [...cleaned].slice(0, 255).join('');
+}
+
+function mimeWithoutParameters(type) {
+  const mime = String(type || '').split(';', 1)[0].trim().toLowerCase();
+  return mime || 'application/octet-stream';
+}
+
+async function sendEncryptedFile(file) {
+  const chat = activeChat();
+  if (!chat) return;
+  if (file.size + 16 > MAX_FILE_BYTES) {
+    setNotice('Файл превышает 25 МБ с учётом шифрования', true);
+    return;
+  }
+  try {
+    if (chat.serverExists === false) await refreshChatDetail(chat);
+    if (chat.serverExists === false) {
+      throw new Error('В новом личном чате сначала отправьте текстовое сообщение: сервер принимает файлы только в уже существующем чате');
+    }
+    await trustedDevicesForUsers(await participantIdsForChat(chat));
+    setNotice('Шифрование и загрузка файла…');
+    const clientMsgId = randomId();
+    const fileBytes = new Uint8Array(await file.arrayBuffer());
+    const fileAad = fileAdditionalData(chat.id, clientMsgId, state.deviceId);
+    const fileEncryption = await encryptBytes(fileBytes, fileAad);
+    const encryptedFileBytes = base64ToBytes(fileEncryption.data);
+    const fileKeyBytes = await exportAesKeyBytes(fileEncryption.key);
+    const mime = mimeWithoutParameters(file.type);
+    const form = new FormData();
+    form.set('chat_id', canonicalChatId(chat.id));
+    form.set('declared_type', mime);
+    form.set('file', new Blob([encryptedFileBytes], { type: 'application/octet-stream' }), 'encrypted-blob');
+    const uploaded = await api('/files', { method: 'POST', body: form });
+    if (uploaded.size !== undefined && Number(uploaded.size) !== encryptedFileBytes.length) {
+      throw new Error('Сервер подтвердил размер файла, отличающийся от загруженного');
+    }
+    const metadata = {
+      v: 1,
+      kind: 'file',
+      file_id: canonicalUuid(uploaded.file_id, 'file_id'),
+      name: safeAttachmentName(file.name),
+      mime,
+      size: file.size,
+      file_key: bytesToBase64(fileKeyBytes),
+      file_iv: fileEncryption.iv
+    };
+    const metadataBytes = encodeFilePayload(metadata);
+    const prepared = await prepareEncryptedMessage(chat, metadataBytes, 'file', [], clientMsgId);
+    await queueMessage(chat, prepared.payload, `Файл: ${metadata.name} (${formatBytes(file.size)})`, 'file', {
+      fileMeta: metadata
+    });
+    setNotice('Файл отправлен');
+  } catch (error) {
+    handleEncryptionOrSendError(error, chat);
+  }
+}
+
+async function downloadFile(message) {
+  try {
+    const metadata = state.fileMeta[message.id];
+    const key = state.fileKeys[message.id];
+    if (!metadata || !key) throw new Error('Метаданные файла недоступны');
+    const encryptedBlob = await api(`/files/${encodeURIComponent(metadata.file_id)}`, { responseType: 'blob' });
+    const encryptedBytes = new Uint8Array(await encryptedBlob.arrayBuffer());
+    if (encryptedBytes.length !== metadata.size + 16) throw new Error('Длина зашифрованного файла не соответствует метаданным');
+    const plaintext = await decryptBytes(
+      key,
+      bytesToBase64(encryptedBytes),
+      metadata.file_iv,
+      fileAdditionalData(message.chat_id, message.client_msg_id, message.sender_device_id)
+    );
+    if (plaintext.length !== metadata.size) throw new Error('Расшифрованная длина файла не соответствует метаданным');
+    const blob = new Blob([plaintext], { type: metadata.mime || 'application/octet-stream' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = safeAttachmentName(metadata.name || 'file');
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function renderKeyWarning() {
+  const chat = activeChat();
+  const warnings = chat ? state.keyWarnings[chat.id] : null;
+  els.keyWarning.hidden = !warnings?.length;
+  if (warnings?.length) {
+    const details = warnings.map(warning => {
+      const owner = warning.userId === state.user?.id ? 'вашего аккаунта' : `пользователя ${usernameById(warning.userId)}`;
+      const kind = warning.kind === 'changed' ? 'Заменён ключ' : 'Новое устройство';
+      return `${kind} ${owner}: device ${String(warning.deviceId).slice(0, 8)}…, fingerprint ${formatFingerprint(warning.fingerprint)}`;
+    }).join('\n');
+    els.keyWarningText.textContent = `Отправка заблокирована до явной проверки. Сверьте отпечатки по независимому каналу:\n${details}`;
+  }
+}
+
+async function trustChangedKeys() {
+  const chat = activeChat();
+  const warnings = chat ? state.keyWarnings[chat.id] : [];
+  for (const warning of warnings || []) {
+    const trustId = trustIdFor(warning.userId, warning.deviceId);
+    const existing = await dbGet('trust', trustId);
+    await dbPut('trust', {
+      id: trustId,
+      server: state.apiUrl,
+      ownerUserId: state.user.id,
+      ownerDeviceId: state.deviceId,
+      userId: warning.userId,
+      deviceId: warning.deviceId,
+      fingerprint: warning.fingerprint,
+      firstSeenAt: existing?.firstSeenAt || Date.now(),
+      approvedAt: Date.now(),
+      pendingApproval: false
+    });
+  }
+  if (chat) delete state.keyWarnings[chat.id];
+  renderKeyWarning();
+  setNotice('Новые ключи отмечены как доверенные');
+}
+
+function websocketUrl() {
+  const url = new URL(state.apiUrl);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.pathname = `${url.pathname.replace(/\/+$/, '')}/ws`;
+  url.search = '';
+  return url.toString();
+}
+
+function scheduleWsReconnect() {
+  if (state.wsManualClose || !state.accessToken) return;
+  clearTimeout(state.wsReconnectTimer);
+  const delay = Math.min(state.wsBackoff, 30000);
+  state.wsBackoff = Math.min(state.wsBackoff * 2, 30000);
+  state.wsReconnectTimer = setTimeout(connectWs, delay);
+}
+
+function connectWs() {
+  if (!state.accessToken || (state.ws && [WebSocket.CONNECTING, WebSocket.OPEN].includes(state.ws.readyState))) return;
+  state.wsConnectionId += 1;
+  clearTimeout(state.wsReconnectTimer);
+  clearTimeout(state.wsConnectTimeout);
+  state.wsManualClose = false;
+  state.wsAuthenticated = false;
+  els.wsStatus.textContent = 'WS: подключение';
+  let ws;
+  try {
+    ws = new WebSocket(websocketUrl());
+  } catch (error) {
+    console.error(error);
+    els.connectionBanner.hidden = false;
+    scheduleWsReconnect();
+    return;
+  }
+  state.ws = ws;
+  state.wsConnectTimeout = setTimeout(() => {
+    if (state.ws !== ws || (ws.readyState === WebSocket.OPEN && state.wsAuthenticated)) return;
+    state.ws = null;
+    state.wsAuthenticated = false;
+    clearInterval(state.wsPingTimer);
+    try { ws.close(); } catch { /* сокет уже закрывается */ }
+    els.wsStatus.textContent = 'WS: timeout подключения';
+    els.connectionBanner.hidden = false;
+    scheduleWsReconnect();
+  }, 10000);
+  ws.addEventListener('open', () => {
+    if (state.ws !== ws) return;
+    try {
+      sendWs('auth', { token: state.accessToken });
+    } catch (error) {
+      console.error(error);
+      ws.close();
+    }
+  });
+  ws.addEventListener('message', event => {
+    if (state.ws !== ws) return;
+    try {
+      handleWsEnvelope(JSON.parse(event.data));
+    } catch (error) {
+      console.error(error);
+    }
+  });
+  ws.addEventListener('close', event => {
+    if (state.ws !== ws) return;
+    state.ws = null;
+    state.wsAuthenticated = false;
+    clearTimeout(state.wsConnectTimeout);
+    clearInterval(state.wsPingTimer);
+    els.wsStatus.textContent = `WS: отключён${event.code ? ` (${event.code})` : ''}`;
+    if (!state.wsManualClose && state.accessToken) {
+      els.connectionBanner.hidden = false;
+      if (event.code === 4429) setNotice('Превышен лимит отправки сообщений. Подождите около минуты.', true);
+      else if (event.code === 4401) setNotice('Сессия WebSocket истекла. Обновляется токен…', true);
+      else if (event.code === 4403) setNotice('Устройство или Origin отклонены сервером.', true);
+      if (event.code === 4401) {
+        refreshAccessToken()
+          .then(() => connectWs())
+          .catch(error => {
+            handleRefreshFailure(error);
+            scheduleWsReconnect();
+          });
+      } else {
+        scheduleWsReconnect();
+      }
+    }
+  });
+  ws.addEventListener('error', () => {
+    if (state.ws === ws) els.wsStatus.textContent = 'WS: ошибка';
+  });
+}
+
+function disconnectWs(manual = false) {
+  state.wsManualClose = manual;
+  clearTimeout(state.wsReconnectTimer);
+  clearTimeout(state.wsConnectTimeout);
+  clearInterval(state.wsPingTimer);
+  if (state.ws) state.ws.close();
+  state.ws = null;
+  state.wsAuthenticated = false;
+}
+
+function sendWs(type, payload = {}) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) throw new Error('WebSocket не подключён');
+  const envelope = { type, id: randomId(), payload };
+  state.ws.send(JSON.stringify(envelope));
+  return envelope.id;
+}
+
+function handleWsEnvelope(envelope) {
+  const type = envelope.type;
+  const payload = envelope.payload || {};
+  switch (type) {
+    case 'auth_ok': {
+      let authUserId = null;
+      let authDeviceId = null;
+      try {
+        authUserId = canonicalUuid(payload.user_id, 'user_id');
+        authDeviceId = canonicalUuid(payload.device_id, 'device_id');
+      } catch {
+        authUserId = null;
+      }
+      if (!authUserId || authUserId !== state.user?.id || authDeviceId !== state.deviceId) {
+        state.wsManualClose = true;
+        try { state.ws?.close(); } catch { /* сокет уже закрывается */ }
+        setNotice('WebSocket подтвердил другого пользователя или устройство. Выполните вход заново.', true);
+        return;
+      }
+      state.wsAuthenticated = true;
+      state.wsBackoff = 1000;
+      clearTimeout(state.wsConnectTimeout);
+      els.connectionBanner.hidden = true;
+      els.wsStatus.textContent = 'WS: подключён';
+      if (Array.isArray(payload.online_list)) state.online = new Set(payload.online_list);
+      else if (Array.isArray(payload.online_list?.user_ids)) state.online = new Set(payload.online_list.user_ids);
+      renderUsers();
+      clearInterval(state.wsPingTimer);
+      state.wsPingTimer = setInterval(() => {
+        try { sendWs('ping', {}); } catch { /* reconnect обработает close */ }
+      }, 30000);
+      void sendPendingMessages();
+      void syncMissingEvents();
+      break;
+    }
+    case 'token_expiring':
+      refreshAccessToken().catch(handleRefreshFailure);
+      break;
+    case 'message_saved':
+      void handleMessageSaved(payload);
+      break;
+    case 'message':
+    case 'message_sync':
+      void processIncomingMessage(payload, type);
+      break;
+    case 'status_update':
+      applyStatusUpdate(payload);
+      break;
+    case 'presence':
+      if (payload.online) state.online.add(payload.user_id);
+      else state.online.delete(payload.user_id);
+      renderUsers();
+      break;
+    case 'online_list':
+      state.online = new Set(payload.user_ids || []);
+      renderUsers();
+      break;
+    case 'unread_update':
+      updateUnread(payload.chat_id, payload.count);
+      break;
+    case 'group_updated':
+      void handleGroupUpdated(payload);
+      break;
+    case 'device_event':
+      void handleDeviceEvent(payload);
+      break;
+    case 'notification':
+      notifyUser(payload.body || 'Новое сообщение', payload.chat_id, payload.mention);
+      break;
+    case 'error':
+      handleWsError(envelope, payload);
+      break;
+    case 'pubkey':
+    case 'pubkey_saved':
+    case 'pong':
+      break;
+    default:
+      break;
+  }
+}
+
+async function handleMessageSaved(payload) {
+  const clientMsgId = payload.client_msg_id;
+  const pending = state.pending.get(clientMsgId);
+  const chatId = canonicalChatId(payload.chat_id || pending?.chatId);
+  if (pending) {
+    state.pending.delete(clientMsgId);
+    await dbDelete('pending', clientMsgId);
+    const message = normalizeMessage({
+      id: payload.message_id,
+      chat_id: chatId,
+      sender_id: state.user.id,
+      sender_device_id: state.deviceId,
+      client_msg_id: clientMsgId,
+      seq: payload.seq,
+      type: pending.type,
+      status: payload.status || 'sent',
+      created_at: payload.created_at,
+      available: true
+    });
+    state.plaintext[message.id] = pending.plaintext;
+    if (pending.fileMeta) {
+      state.fileMeta[message.id] = pending.fileMeta;
+      state.fileKeys[message.id] = await importAesKeyBytes(base64ToBytes(pending.fileMeta.file_key));
+      const list = state.messages[chatId] || [];
+      const local = list.find(item => item.id === clientMsgId);
+      if (local) local.id = message.id;
+    }
+    const chat = state.chats.find(item => item.id === chatId);
+    if (chat) chat.serverExists = true;
+    const list = state.messages[chatId] || [];
+    const index = list.findIndex(item => item.id === clientMsgId);
+    if (index >= 0) list[index] = message;
+    else mergeMessages(chatId, [message]);
+    if (chatId === state.activeChatId) renderMessages(true);
+    if (pending.offlineDraft) setNotice('Отложенное сообщение отправлено');
+  }
+  scheduleChatsReload();
+}
+
+async function processIncomingMessage(payload, eventType = 'message') {
+  const message = normalizeMessage(payload);
+  if (!message.id || !message.chat_id) return;
+  mergeMessages(message.chat_id, [message]);
+  await decryptMessage(message);
+  if (eventType === 'message') {
+    try { sendWs('ack', { message_id: message.id }); } catch { /* будет повторная синхронизация */ }
+  }
+  if (message.chat_id === state.activeChatId) {
+    renderMessages(true);
+    markActiveChatRead();
+  } else {
+    incrementUnread(message.chat_id);
+  }
+  const muted = state.chats.find(chat => chat.id === message.chat_id)?.notifications_muted;
+  const mention = (message.mentions || []).includes(state.user?.id);
+  if (eventType === 'message' && (!muted || mention)) notifyUser('Новое сообщение', message.chat_id, mention);
+  scheduleChatsReload();
+}
+
+async function retryPendingAfterKeyMismatch(pending) {
+  try {
+    const chat = state.chats.find(item => item.id === pending.chatId);
+    if (!chat) throw new Error('Чат для повторной отправки не найден');
+    if (chat.type === 'group') await loadGroupDetail(chat.id);
+    else await refreshChatDetail(chat);
+
+    const alreadySaved = await findPendingInHistory(chat, pending);
+    if (alreadySaved) {
+      state.pending.delete(pending.clientMsgId);
+      await dbDelete('pending', pending.clientMsgId);
+      mergeMessages(chat.id, [alreadySaved]);
+      if (!state.plaintext[alreadySaved.id]) state.plaintext[alreadySaved.id] = pending.plaintext;
+      await decryptMessage(alreadySaved);
+      chat.serverExists = true;
+      if (chat.id === state.activeChatId) renderMessages(true);
+      setNotice('Предыдущая попытка уже была сохранена сервером; повторное сообщение не создано');
+      return;
+    }
+
+    const bytes = pending.type === 'file' && pending.fileMeta
+      ? encodeFilePayload(pending.fileMeta)
+      : encodeTextPayload(pending.plaintext);
+    const mentions = pending.payload?.mentions || mentionsFromText(pending.plaintext, chat);
+    const prepared = await prepareEncryptedMessage(chat, bytes, pending.type, mentions, pending.clientMsgId);
+    prepared.payload.client_msg_id = pending.clientMsgId;
+    pending.payload = prepared.payload;
+    pending.status = 'pending';
+    pending.requestId = null;
+    await dbPut('pending', pending);
+    sendPendingMessage(pending);
+    setNotice('Ключи обновлены, сообщение отправлено повторно');
+  } catch (error) {
+    await markPendingFailed(pending, 'rebuild');
+    if (error.keyWarnings) {
+      state.keyWarnings[pending.chatId] = error.keyWarnings;
+      if (pending.chatId === state.activeChatId) renderKeyWarning();
+    }
+    showError(error);
+  }
+}
+
+async function findPendingInHistory(chat, pending) {
+  let cursor = null;
+  for (let page = 0; page < 10; page += 1) {
+    const params = new URLSearchParams({ chat_id: canonicalChatId(chat.id), limit: '200' });
+    if (cursor) params.set('before', cursor);
+    let data;
+    try {
+      data = await api(`/history?${params}`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+    const found = itemsOf(data, 'items', 'messages')
+      .map(normalizeMessage)
+      .find(message => message.client_msg_id === pending.clientMsgId && message.sender_device_id === pending.deviceId);
+    if (found) return found;
+    cursor = data.next_cursor || null;
+    if (!cursor) break;
+  }
+  return null;
+}
+
+function applyStatusUpdate(payload) {
+  const list = state.messages[payload.chat_id] || [];
+  const message = list.find(item => item.id === payload.message_id);
+  if (message) {
+    const rank = { sent: 0, delivered: 1, read: 2 };
+    if ((rank[payload.status] || 0) >= (rank[message.status] || 0)) {
+      message.status = payload.status;
+      message.status_by = payload.by;
+    }
+    if (payload.chat_id === state.activeChatId) renderMessages();
+  }
+  scheduleChatsReload();
+}
+
+function updateUnread(chatId, count) {
+  const chat = state.chats.find(item => item.id === chatId);
+  if (chat) {
+    chat.unread_count = Number(count || 0);
+    renderChats();
+    updateDocumentTitle();
+  }
+}
+
+function incrementUnread(chatId) {
+  const chat = state.chats.find(item => item.id === chatId);
+  if (chat) updateUnread(chatId, Number(chat.unread_count || 0) + 1);
+}
+
+function updateDocumentTitle() {
+  const total = state.chats.reduce((sum, chat) => sum + Number(chat.unread_count || 0), 0);
+  document.title = total ? `(${total}) Amini` : 'Amini — защищённый мессенджер';
+}
+
+function markActiveChatRead() {
+  const chat = activeChat();
+  if (!chat || !state.wsAuthenticated) return;
+  const list = state.messages[chat.id] || [];
+  const latest = [...list].reverse().find(message => message.id && !message.pending);
+  if (!latest) return;
+  if (Number(chat.unread_count || 0) === 0 && latest.sender_id === state.user?.id) return;
+  try {
+    sendWs('read', { chat_id: chat.id, up_to_message_id: latest.id });
+    updateUnread(chat.id, 0);
+  } catch {
+    // Отправим после переподключения.
+  }
+}
+
+function syncMetaKey() {
+  return `lastSeq:${state.apiUrl}:${state.user?.id}:${state.deviceId}`;
+}
+
+async function syncMissingEvents() {
+  if (!state.accessToken) return;
+  if (state.syncPromise) return state.syncPromise;
+  state.syncPromise = performSyncMissingEvents().finally(() => {
+    state.syncPromise = null;
+  });
+  return state.syncPromise;
+}
+
+async function performSyncMissingEvents() {
+  const syncToken = state.accessToken;
+  const metaKey = syncMetaKey();
+  const stored = Number(await getMeta(metaKey) || 0);
+  let since = stored;
+  try {
+    for (let page = 0; page < 100; page += 1) {
+      if (!state.accessToken || state.accessToken !== syncToken) return;
+      const data = await api(`/sync?since_seq=${since}&limit=200`);
+      for (const event of itemsOf(data, 'events')) {
+        if (!state.accessToken || state.accessToken !== syncToken) return;
+        await processSyncEvent(event);
+        since = Math.max(since, Number(event.seq || 0));
+      }
+      if (data.last_seq) since = Math.max(since, Number(data.last_seq));
+      if (!state.accessToken || state.accessToken !== syncToken) return;
+      await setMeta(metaKey, since);
+      state.lastSeq = since;
+      if (!data.has_more) break;
+    }
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+async function processSyncEvent(event) {
+  const type = event.type;
+  const payload = event.payload || {};
+  if (type === 'message' || type === 'message_sync') await processIncomingMessage(payload, type);
+  else if (type === 'status_update') applyStatusUpdate(payload);
+  else if (type === 'unread_update') updateUnread(payload.chat_id, payload.count);
+  else if (type === 'group_updated') await handleGroupUpdated(payload);
+  else if (type === 'device_event') await handleDeviceEvent(payload, false);
+}
+
+async function handleGroupUpdated(payload) {
+  await loadChats();
+  if (payload.chat_id === state.activeChatId) {
+    await loadGroupDetail(payload.chat_id).catch(() => null);
+    renderChatHeader();
+  }
+}
+
+async function handleDeviceEvent(payload, notify = true) {
+  await loadDevices(false).catch(() => null);
+  if (notify) setNotice(payload.event === 'device_revoked' ? 'Устройство отозвано' : 'Изменился список устройств или ключей');
+  if ((payload.device_id || payload.deviceId) === state.deviceId && payload.event === 'device_revoked') {
+    clearSessionMemory();
+    renderAuthVisibility();
+    setNotice('Это устройство было отозвано. Войдите снова.', true);
+  }
+}
+
+function handleWsError(envelope, payload) {
+  const code = payload.code || 'WS_ERROR';
+  const pending = [...state.pending.values()].find(item => item.requestId === envelope.id);
+  if (code === 'KEY_MISMATCH') {
+    if (pending) void retryPendingAfterKeyMismatch(pending);
+    else setNotice('Состав ключей изменился. Обновите ключи и повторите отправку.', true);
+    return;
+  }
+  if (pending && ['MESSAGE_REJECTED', 'BAD_EVENT'].includes(code)) {
+    void markPendingFailed(pending, 'rejected');
+  }
+  if (code === 'MESSAGE_TOO_LONG') setNotice('Сообщение слишком длинное. Отправьте его файлом.', true);
+  else setNotice(payload.message || `WebSocket error: ${code}`, true);
+}
+
+let chatsReloadTimer = null;
+function scheduleChatsReload() {
+  clearTimeout(chatsReloadTimer);
+  chatsReloadTimer = setTimeout(() => loadChats().catch(() => null), 300);
+}
+
+async function toggleMute() {
+  const chat = activeChat();
+  if (!chat) return;
+  try {
+    await api(`/chats/${encodeURIComponent(chat.id)}/notifications`, {
+      method: 'PATCH',
+      body: { muted: !chat.notifications_muted }
+    });
+    chat.notifications_muted = !chat.notifications_muted;
+    renderChats();
+    renderChatHeader();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function openGroupDialog() {
+  els.groupError.textContent = '';
+  els.groupName.value = '';
+  els.groupMembers.replaceChildren();
+  for (const user of state.users.slice(0, 50)) {
+    const label = node('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = user.id;
+    label.append(checkbox, document.createTextNode(user.username));
+    els.groupMembers.append(label);
+  }
+  els.groupDialog.showModal();
+}
+
+async function createGroup(event) {
+  event.preventDefault();
+  const memberIds = [...els.groupMembers.querySelectorAll('input:checked')].map(input => input.value);
+  const name = els.groupName.value.trim();
+  if (!name) return;
+  try {
+    const data = await api('/groups', {
+      method: 'POST',
+      body: { name, member_ids: memberIds }
+    });
+    els.groupDialog.close();
+    await loadChats();
+    if (data.chat_id) await selectChat(data.chat_id);
+  } catch (error) {
+    showError(error, els.groupError);
+  }
+}
+
+async function openGroupDetails() {
+  const chat = activeChat();
+  if (!chat || chat.type !== 'group') return;
+  try {
+    const members = await loadGroupDetail(chat.id);
+    els.detailsPane.replaceChildren();
+    const header = node('div', 'details-header');
+    header.append(node('h2', '', chatDisplayName(chat)));
+    header.append(makeButton('Закрыть', () => { els.detailsPane.hidden = true; }));
+    els.detailsPane.append(header);
+    const currentRole = members.find(member => member.user_id === state.user.id)?.role || 'member';
+    for (const member of members) {
+      const row = node('div', 'member-row');
+      row.append(node('strong', '', member.username || member.user_id), node('div', 'muted', `${member.role} · ${member.user_id}`));
+      const actions = node('div', 'member-actions');
+      if (['owner', 'admin'].includes(currentRole) && member.user_id !== state.user.id) {
+        actions.append(makeButton(member.role === 'admin' ? 'Сделать member' : 'Сделать admin', () => void changeMemberRole(chat.id, member)));
+        actions.append(makeButton('Исключить', () => void removeGroupMember(chat.id, member), 'danger'));
+      }
+      const fingerprints = node('div', 'fingerprint', 'Отпечатки ключей: загрузка…');
+      row.append(actions, fingerprints);
+      void renderMemberFingerprints(fingerprints, member.user_id);
+      els.detailsPane.append(row);
+    }
+    if (['owner', 'admin'].includes(currentRole)) {
+      const select = document.createElement('select');
+      for (const user of state.users.filter(user => !members.some(member => member.user_id === user.id))) {
+        const option = document.createElement('option');
+        option.value = user.id;
+        option.textContent = user.username;
+        select.append(option);
+      }
+      const addButton = makeButton('Добавить участника', () => void addGroupMember(chat.id, select.value));
+      els.detailsPane.append(node('h3', '', 'Добавить'), select, addButton);
+    }
+    els.detailsPane.hidden = false;
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function renderMemberFingerprints(target, userId) {
+  try {
+    const keys = await fetchUserKeys(userId);
+    target.textContent = keys.length
+      ? `Отпечатки: ${keys.map(key => formatFingerprint(key.fingerprint)).join(' · ')}`
+      : 'Активные ключи отсутствуют';
+  } catch {
+    target.textContent = 'Не удалось загрузить отпечатки';
+  }
+}
+
+async function addGroupMember(chatId, userId) {
+  if (!userId) return;
+  try {
+    await api(`/groups/${encodeURIComponent(chatId)}/members`, { method: 'POST', body: { user_id: userId, role: 'member' } });
+    await openGroupDetails();
+  } catch (error) { showError(error); }
+}
+
+async function removeGroupMember(chatId, member) {
+  if (!confirm(`Исключить ${member.username || member.user_id} из группы?`)) return;
+  try {
+    await api(`/groups/${encodeURIComponent(chatId)}/members/${encodeURIComponent(member.user_id)}`, { method: 'DELETE' });
+    await openGroupDetails();
+    await loadChats();
+  } catch (error) { showError(error); }
+}
+
+async function changeMemberRole(chatId, member) {
+  try {
+    await api(`/groups/${encodeURIComponent(chatId)}/members/${encodeURIComponent(member.user_id)}`, {
+      method: 'PATCH',
+      body: { role: member.role === 'admin' ? 'member' : 'admin' }
+    });
+    await openGroupDetails();
+  } catch (error) { showError(error); }
+}
+
+async function searchLocalMessages() {
+  const query = els.messageSearch.value.trim().toLowerCase();
+  document.querySelectorAll('.message.highlight').forEach(item => item.classList.remove('highlight'));
+  state.searchMatches = [];
+  state.searchIndex = -1;
+  if (!query || !state.activeChatId) {
+    els.searchStatus.textContent = '';
+    return;
+  }
+  const indexedTexts = await dbGetAll('texts');
+  const inScope = item => item.server === state.apiUrl && item.userId === state.user?.id && item.deviceId === state.deviceId;
+  for (const row of indexedTexts.filter(item => inScope(item) && item.chatId === state.activeChatId)) {
+    if (!state.plaintext[row.messageId]) state.plaintext[row.messageId] = row.text;
+  }
+  const matches = (state.messages[state.activeChatId] || []).filter(message => (state.plaintext[message.id] || '').toLowerCase().includes(query));
+  state.searchMatches = matches;
+  els.searchStatus.textContent = matches.length ? `Найдено: ${matches.length}` : 'Не найдено';
+  if (matches.length) {
+    const element = document.querySelector(`[data-message-id="${escapeId(matches[0].id)}"]`);
+    element?.classList.add('highlight');
+    element?.scrollIntoView({ block: 'center' });
+  }
+}
+
+function notifyUser(text, chatId = null, mention = false) {
+  updateDocumentTitle();
+  if (document.visibilityState === 'visible' && chatId === state.activeChatId) return;
+  playNotificationSound(mention);
+  if (Notification.permission === 'granted') {
+    const notification = new Notification('Amini', { body: text, tag: chatId || 'amini' });
+    notification.onclick = () => {
+      window.focus();
+      if (chatId) void selectChat(chatId);
+    };
+  }
+}
+
+function playNotificationSound(mention = false) {
+  try {
+    const Context = window.AudioContext || window.webkitAudioContext;
+    if (!Context) return;
+    const context = new Context();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = mention ? 880 : 620;
+    gain.gain.value = 0.035;
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.12);
+    oscillator.onended = () => context.close();
+  } catch {
+    // Звук может быть заблокирован до пользовательского жеста.
+  }
+}
+
+async function togglePushNotifications() {
+  try {
+    if (state.pushSubscription) {
+      await state.pushSubscription.unsubscribe();
+      await api('/push/subscribe', { method: 'DELETE' }).catch(() => null);
+      state.pushSubscription = null;
+      els.pushStatus.textContent = 'Push отключён';
+      updatePushButton();
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Разрешение на уведомления не выдано');
+    const registration = await navigator.serviceWorker.ready;
+    const vapidKey = await getMeta('vapidPublicKey');
+    const options = { userVisibleOnly: true };
+    if (vapidKey) options.applicationServerKey = urlBase64ToUint8Array(vapidKey);
+    const subscription = await registration.pushManager.subscribe(options);
+    const json = subscription.toJSON();
+    await api('/push/subscribe', {
+      method: 'POST',
+      body: { endpoint: json.endpoint, keys: json.keys }
+    });
+    state.pushSubscription = subscription;
+    els.pushStatus.textContent = 'Push включён';
+    updatePushButton();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function updatePushButton() {
+  els.notificationsButton.textContent = state.pushSubscription ? 'Отключить уведомления' : 'Включить уведомления';
+}
+
+async function refreshPushState() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    els.pushStatus.textContent = 'Web Push не поддерживается браузером';
+    els.notificationsButton.disabled = true;
+    return;
+  }
+  try {
+    els.vapidKeyInput.value = await getMeta('vapidPublicKey') || '';
+    const registration = await navigator.serviceWorker.ready;
+    state.pushSubscription = await registration.pushManager.getSubscription();
+    els.pushStatus.textContent = state.pushSubscription ? 'Push включён' : 'Push отключён';
+  } catch {
+    els.pushStatus.textContent = 'Не удалось проверить состояние Push';
+  }
+  updatePushButton();
+}
+
+function urlBase64ToUint8Array(value) {
+  const padding = '='.repeat((4 - value.length % 4) % 4);
+  const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/');
+  return base64ToBytes(base64);
+}
+
+async function saveVapidKey() {
+  await setMeta('vapidPublicKey', els.vapidKeyInput.value.trim());
+  els.pushStatus.textContent = 'VAPID key сохранён';
+}
+
+async function loadDevices(showErrors = true) {
+  if (!state.accessToken) return;
+  try {
+    const data = await api('/devices');
+    state.devices = itemsOf(data, 'items', 'devices');
+    renderDevices();
+  } catch (error) {
+    if (showErrors) showError(error);
+  }
+}
+
+function renderDevices() {
+  els.devicesList.replaceChildren();
+  if (!state.devices.length) {
+    els.devicesList.append(node('div', 'empty-state', 'Устройства не найдены'));
+    return;
+  }
+  for (const device of state.devices) {
+    const id = device.device_id || device.id;
+    const row = node('div', 'device-row');
+    const revoked = Boolean(device.revoked_at);
+    row.append(
+      node('strong', '', `${device.name || 'Устройство'}${id === state.deviceId ? ' · текущее' : ''}`),
+      node('div', 'muted', `${String(id).slice(0, 8)} · ${revoked ? 'отозвано' : 'active'} · ${formatTime(device.last_seen_at || device.created_at)}`),
+      node('div', 'fingerprint', formatFingerprint(device.fingerprint || ''))
+    );
+    const actions = node('div', 'device-actions');
+    if (!revoked) {
+      actions.append(makeButton('Переименовать', () => void renameDevice(device)));
+      if (id !== state.deviceId) actions.append(makeButton('Отозвать', () => void revokeDevice(device), 'danger'));
+    }
+    row.append(actions);
+    els.devicesList.append(row);
+  }
+}
+
+async function renameDevice(device) {
+  const id = device.device_id || device.id;
+  const name = prompt('Название устройства', device.name || '');
+  if (!name) return;
+  try {
+    await api(`/devices/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } });
+    await loadDevices(false);
+  } catch (error) { showError(error); }
+}
+
+async function revokeDevice(device) {
+  const id = device.device_id || device.id;
+  if (!confirm(`Отозвать устройство ${device.name || id}?`)) return;
+  try {
+    await api(`/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await loadDevices(false);
+  } catch (error) { showError(error); }
+}
+
+async function createBackup() {
+  const password = els.backupPassword.value;
+  if (password.length < 8) {
+    els.backupStatus.textContent = 'Пароль backup должен быть не короче 8 символов';
+    return;
+  }
+  try {
+    const entries = await keyEntriesForDevice(state.deviceId);
+    if (!entries.length) throw new Error('Нет ключей текущего устройства для backup');
+    const blob = await createKeyBackup(entries, password, state.user.id, state.deviceId);
+    await api(`/devices/${encodeURIComponent(state.deviceId)}/key-backup`, {
+      method: 'PUT',
+      body: { encrypted_blob: blob }
+    });
+    els.backupPassword.value = '';
+    els.backupStatus.textContent = 'Backup сохранён на сервере в формате amini-key-backup-1';
+  } catch (error) { showError(error); }
+}
+
+async function restoreBackup() {
+  const password = els.backupPassword.value;
+  if (!password) {
+    els.backupStatus.textContent = 'Введите пароль backup';
+    return;
+  }
+  try {
+    els.backupStatus.textContent = 'Расшифровка backup и восстановление…';
+    const data = await api('/me/key-backups');
+    const backups = itemsOf(data, 'items', 'backups');
+    if (!backups.length) throw new Error('Backups не найдены');
+    let restoredCount = 0;
+    let recoveredCount = 0;
+    let skippedCount = 0;
+    const errors = [];
+    for (const backup of backups) {
+      const sourceDeviceId = backup.device_id || backup.deviceId;
+      try {
+        const entries = await restoreKeyBackup(backup.encrypted_blob, password, state.user.id, sourceDeviceId);
+        await saveRestoredKeyEntries(entries, sourceDeviceId);
+        restoredCount += entries.length;
+        if (canonicalUuid(sourceDeviceId, 'source_device_id') !== state.deviceId) {
+          const recovery = await recoverHistoryFromSource(sourceDeviceId, entries);
+          recoveredCount += recovery.accepted;
+          skippedCount += recovery.skipped;
+        }
+      } catch (error) {
+        errors.push(error.message || String(error));
+      }
+    }
+    if (!restoredCount) throw new Error(errors[0] || 'Не удалось восстановить backup');
+    const currentEntries = await keyEntriesForDevice(state.deviceId);
+    const currentRaw = currentEntries.find(entry => entry.fingerprint === state.deviceKey?.fingerprint);
+    if (currentRaw) state.deviceKey = await hydrateDeviceKeyEntry(currentRaw);
+    els.backupPassword.value = '';
+    for (const [messageId, text] of Object.entries(state.plaintext)) {
+      if (text === DECRYPTION_FAILURE_TEXT) delete state.plaintext[messageId];
+    }
+    await loadChats();
+    const chat = activeChat();
+    if (chat) {
+      await loadHistory(chat, true);
+      renderMessages(true);
+    }
+    const parts = [`Восстановлено ключей: ${restoredCount}`];
+    if (recoveredCount) parts.push(`перенесено конвертов: ${recoveredCount}`);
+    if (skippedCount) parts.push(`пропущено элементов: ${skippedCount}`);
+    if (errors.length) parts.push(`ошибок backup: ${errors.length}`);
+    els.backupStatus.textContent = parts.join(', ');
+  } catch (error) { showError(error); }
+}
+
+async function recoverHistoryFromSource(sourceDeviceId, sourceEntries) {
+  const source = canonicalUuid(sourceDeviceId, 'source_device_id');
+  if (!state.deviceKey?.publicKey || !state.deviceKey?.privateKey) throw new Error('Текущее устройство не имеет проверенной RSA-пары');
+  const hydratedSourceEntries = [];
+  for (const entry of sourceEntries) hydratedSourceEntries.push(await hydrateDeviceKeyEntry(entry));
+  const progressKey = `recovery:${state.apiUrl}:${state.user.id}:${source}:${state.deviceId}:${state.deviceKey.fingerprint}`;
+  const storedProgress = await getMeta(progressKey);
+  let afterSeq = Number(storedProgress?.complete ? 0 : storedProgress?.afterSeq || 0);
+  let accepted = 0;
+  let skipped = 0;
+  for (;;) {
+    const previousAfterSeq = afterSeq;
+    const params = new URLSearchParams({ source_device_id: source, after_seq: String(afterSeq), limit: '100' });
+    const pageData = await api(`/history/recovery?${params}`);
+    if (canonicalUuid(pageData.target_device_id, 'device_id') !== state.deviceId) {
+      throw new Error('Recovery вернул другое целевое устройство');
+    }
+    if (String(pageData.target_fingerprint || '').toLowerCase() !== state.deviceKey.fingerprint) {
+      throw new Error('Recovery вернул неверный fingerprint целевого устройства');
+    }
+    const keys = [];
+    for (const item of itemsOf(pageData, 'items')) {
+      try {
+        keys.push(await rewrapRecoveryItem(item, hydratedSourceEntries));
+      } catch (error) {
+        skipped += 1;
+        console.warn('Пропущено сообщение recovery', item.message_id, error.message);
+      }
+    }
+    if (keys.length) {
+      const result = await postRecoveryPackageWithRetry(source, keys);
+      if (Number(result.accepted || 0) !== keys.length) {
+        throw new Error('Сервер подтвердил неполный recovery-пакет');
+      }
+      accepted += keys.length;
+    }
+    afterSeq = Math.max(afterSeq, Number(pageData.last_seq || afterSeq));
+    await setMeta(progressKey, { afterSeq, complete: false, updatedAt: Date.now() });
+    if (pageData.has_more && afterSeq <= previousAfterSeq) {
+      throw new Error('Recovery pagination не продвигается вперёд');
+    }
+    if (!pageData.has_more) break;
+  }
+  await deleteMeta(progressKey);
+  return { accepted, skipped };
+}
+
+async function rewrapRecoveryItem(item, hydratedSourceEntries) {
+  let rawMessageKey = null;
+  for (const entry of hydratedSourceEntries) {
+    try {
+      rawMessageKey = await unwrapAesKeyBytes(item.key, entry.privateKey);
+      break;
+    } catch {
+      // Пробуем предыдущую версию ключа источника.
+    }
+  }
+  if (!rawMessageKey) throw new Error('Исходный конверт не снят ключами backup');
+  const messageKey = await importAesKeyBytes(rawMessageKey);
+  const plaintextBytes = await decryptBytes(
+    messageKey,
+    item.data,
+    item.iv,
+    additionalData(item.chat_id, item.client_msg_id, item.sender_device_id)
+  );
+  decodeMessagePayload(plaintextBytes, item.type);
+  const wrapped = await wrapRawAesKey(rawMessageKey, state.deviceKey);
+  const verification = await unwrapAesKeyBytes(wrapped.key, state.deviceKey.privateKey);
+  if (!constantTimeEqualBytes(verification, rawMessageKey)) {
+    throw new Error('Локальная проверка нового recovery-конверта не прошла');
+  }
+  return {
+    message_id: canonicalUuid(item.message_id, 'message_id'),
+    key: wrapped.key
+  };
+}
+
+async function postRecoveryPackageWithRetry(sourceDeviceId, keys) {
+  const body = {
+    source_device_id: canonicalUuid(sourceDeviceId, 'source_device_id'),
+    target_fingerprint: state.deviceKey.fingerprint,
+    keys
+  };
+  try {
+    return await api('/history/recovery', { method: 'POST', body });
+  } catch (error) {
+    if (!isOfflineLikeError(error)) throw error;
+    await new Promise(resolve => setTimeout(resolve, 700));
+    return api('/history/recovery', { method: 'POST', body, retry: false });
+  }
+}
+
+async function deleteBackup() {
+  if (!confirm('Удалить encrypted key backup текущего устройства?')) return;
+  try {
+    await api(`/devices/${encodeURIComponent(state.deviceId)}/key-backup`, { method: 'DELETE' });
+    els.backupStatus.textContent = 'Backup удалён';
+  } catch (error) { showError(error); }
+}
+
+async function changePassword() {
+  const current = els.currentPassword.value;
+  const next = els.newPassword.value;
+  const errors = validatePassword(next, state.user?.username || '');
+  if (errors.length) {
+    els.passwordStatus.textContent = errors.join('; ');
+    return;
+  }
+  try {
+    await api('/auth/change-password', {
+      method: 'POST',
+      body: { current_password: current, new_password: next }
+    });
+    els.passwordStatus.textContent = 'Пароль изменён. Все сессии отозваны, выполните вход снова.';
+    setTimeout(() => void logout(), 1200);
+  } catch (error) { showError(error); }
+}
+
+async function exportData() {
+  try {
+    const data = await api('/me/export');
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `amini-export-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    els.privacyStatus.textContent = 'Экспорт сформирован';
+  } catch (error) { showError(error); }
+}
+
+async function deleteAccount() {
+  if (!confirm('Удалить аккаунт и отозвать все устройства? Действие необратимое.')) return;
+  try {
+    await api('/me', { method: 'DELETE' });
+    clearSessionMemory();
+    await deleteMeta('sessionProfile');
+    renderAuthVisibility();
+    setNotice('Аккаунт удалён');
+  } catch (error) { showError(error); }
+}
+
+async function detectAdminCapabilities() {
+  state.capabilities = { admin: false, auditor: false };
+  try {
+    await api('/admin/users?limit=1');
+    state.capabilities.admin = true;
+    state.capabilities.auditor = true;
+  } catch {
+    try {
+      await api('/audit?limit=1');
+      state.capabilities.auditor = true;
+    } catch {
+      state.capabilities.auditor = false;
+    }
+  }
+  els.adminTab.hidden = !(state.capabilities.admin || state.capabilities.auditor);
+}
+
+async function loadAdminUsers(showErrors = false) {
+  if (!state.capabilities.admin) return;
+  try {
+    const data = await api('/admin/users');
+    renderAdminUsers(itemsOf(data, 'items', 'users'));
+  } catch (error) {
+    if (showErrors) showError(error);
+  }
+}
+
+function renderAdminUsers(users) {
+  els.adminUsers.replaceChildren();
+  for (const user of users) {
+    const card = node('div', 'item-card');
+    const title = node('div', 'item-title', `${user.username} · ${user.role || 'user'}`);
+    const subtitle = node('div', 'item-subtitle', `${user.status || 'active'} · ${user.id}`);
+    const actions = node('div', 'member-actions');
+    if (user.id !== state.user.id) {
+      actions.append(makeButton(user.status === 'blocked' ? 'Разблокировать' : 'Блокировать', () => void adminUserAction(user, user.status === 'blocked' ? 'unblock' : 'block')));
+      actions.append(makeButton('Удалить', () => void adminUserAction(user, 'delete'), 'danger'));
+    }
+    card.append(title, subtitle, actions);
+    els.adminUsers.append(card);
+  }
+}
+
+async function adminUserAction(user, action) {
+  if (action === 'delete' && !confirm(`Удалить пользователя ${user.username}?`)) return;
+  try {
+    await api(`/admin/users/${encodeURIComponent(user.id)}/${action}`, { method: 'POST' });
+    await loadAdminUsers(false);
+  } catch (error) { showError(error); }
+}
+
+async function loadAudit(showErrors = false) {
+  try {
+    const params = new URLSearchParams({ limit: '100' });
+    if (els.auditEventType.value.trim()) params.set('event_type', els.auditEventType.value.trim());
+    if (els.auditRequestId.value.trim()) params.set('request_id', els.auditRequestId.value.trim());
+    const data = await api(`/audit?${params}`);
+    renderAudit(itemsOf(data, 'items'));
+  } catch (error) {
+    if (showErrors) showError(error);
+  }
+}
+
+function renderAudit(items) {
+  els.auditList.replaceChildren();
+  for (const item of items) {
+    const card = node('div', 'item-card');
+    card.append(
+      node('div', 'item-title', `${item.event_type || 'event'} · ${item.result || ''}`),
+      node('div', 'item-subtitle', `${formatTime(item.occurred_at)} · seq ${item.sequence || ''}`),
+      node('div', 'item-subtitle', JSON.stringify(item.metadata || {}).slice(0, 300))
+    );
+    els.auditList.append(card);
+  }
+}
+
+async function verifyAudit() {
+  try {
+    const data = await api('/audit/verify');
+    els.auditOutput.textContent = `valid=${data.valid}, last_sequence=${data.last_sequence}`;
+  } catch (error) { showError(error); }
+}
+
+async function loadMetrics() {
+  try {
+    els.auditOutput.textContent = await api('/admin/metrics', { responseType: 'text' });
+  } catch (error) { showError(error); }
+}
