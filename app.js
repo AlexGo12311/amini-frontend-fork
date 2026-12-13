@@ -94,7 +94,7 @@ const state = {
 
 const els = {};
 const ids = [
-  'connectionBanner', 'notice', 'authView', 'appView', 'connectionStatus', 'httpStatus', 'wsStatus',
+  'connectionBanner', 'notice', 'bootView', 'authView', 'appView', 'connectionStatus', 'httpStatus', 'wsStatus',
   'loginForm', 'loginUsername', 'loginPassword', 'loginNewDevice', 'loginError', 'registerForm', 'registerUsername',
   'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
   'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
@@ -120,10 +120,14 @@ function init() {
   bindEvents();
   initTheme();
   setAuthTab('login');
-  renderAuthVisibility();
   void checkHealth();
   void navigator.serviceWorker?.register('/sw.js').catch(() => null);
-  void restoreSession();
+  void restoreSession().catch(error => {
+    console.error(error);
+    clearSessionMemory();
+    renderAuthVisibility();
+    setNotice('Не удалось восстановить локальную сессию. Выполните вход заново.', true);
+  });
 }
 
 function cacheElements() {
@@ -868,7 +872,10 @@ function deviceProfileKey(usernameNormalized) {
 async function restoreSession() {
   await migrateLegacyKeys();
   const profile = await getMeta('sessionProfile');
-  if (!profile?.user || !profile.deviceId || profile.server !== state.apiUrl) return;
+  if (!profile?.user || !profile.deviceId || profile.server !== state.apiUrl) {
+    renderAuthVisibility();
+    return;
+  }
   try {
     state.user = profile.user;
     rememberUsers([state.user]);
@@ -1059,6 +1066,7 @@ async function logout() {
 }
 
 function renderAuthVisibility() {
+  els.bootView.hidden = true;
   const authenticated = Boolean(state.accessToken && state.user);
   els.authView.hidden = authenticated;
   els.appView.hidden = !authenticated;
@@ -2130,7 +2138,7 @@ function handleEncryptionOrSendError(error, chat) {
 
 function updateComposer() {
   const length = [...els.messageInput.value].length;
-  els.sendButton.disabled = !activeChat() || !els.messageInput.value.trim();
+  els.sendButton.disabled = !activeChat();
   els.messageInput.style.height = 'auto';
   els.messageInput.style.height = `${Math.min(Math.max(els.messageInput.scrollHeight, 38), 132)}px`;
   els.charCounter.textContent = `${length}/${MAX_MESSAGE_CHARS}`;
@@ -2731,7 +2739,7 @@ function handleWsError(envelope, payload) {
     else setNotice('Состав ключей изменился. Обновите ключи и повторите отправку.', true);
     return;
   }
-  if (pending && ['MESSAGE_REJECTED', 'BAD_EVENT'].includes(code)) {
+  if (pending) {
     void markPendingFailed(pending, 'rejected');
   }
   if (code === 'MESSAGE_TOO_LONG') setNotice('Сообщение слишком длинное. Отправьте его файлом.', true);

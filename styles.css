@@ -173,6 +173,34 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
 #connectionBanner:not([hidden]) ~ .auth-screen { padding-top: 58px; }
 
 /* ===== Authentication ===== */
+.boot-screen {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 32px 16px;
+}
+.boot-card {
+  display: grid;
+  justify-items: center;
+  gap: 11px;
+  color: var(--muted);
+  text-align: center;
+}
+.boot-card h1 {
+  margin: 0;
+  color: var(--accent);
+}
+.boot-card p { margin: 0; }
+.boot-spinner {
+  width: 30px;
+  height: 30px;
+  border: 3px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: bootSpin .8s linear infinite;
+}
+@keyframes bootSpin { to { transform: rotate(360deg); } }
+
 .auth-screen {
   display: flex;
   min-height: 100vh;

@@ -12,7 +12,16 @@
   <div id="connectionBanner" class="connection-banner" hidden>Нет соединения. Переподключение…</div>
   <p id="notice" class="notice" role="status"></p>
 
-  <section id="authView" class="auth-screen">
+  <section id="bootView" class="boot-screen" aria-live="polite">
+    <div class="boot-card">
+      <div class="auth-logo">A</div>
+      <h1>Amini</h1>
+      <div class="boot-spinner" aria-hidden="true"></div>
+      <p>Восстановление защищённой сессии…</p>
+    </div>
+  </section>
+
+  <section id="authView" class="auth-screen" hidden>
     <div class="auth-card">
       <div class="auth-brand">
         <div class="auth-logo">A</div>
