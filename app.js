@@ -53,6 +53,10 @@ const state = {
   users: [],
   usersCursor: null,
   usersQuery: '',
+  userDirectory: new Map(),
+  userLookupQueue: [],
+  userLookupProcessing: false,
+  unresolvedUserIds: new Set(),
   chats: [],
   activeChatId: null,
   activePeerId: null,
@@ -290,6 +294,91 @@ function itemsOf(data, ...keys) {
   if (Array.isArray(data)) return data;
   for (const key of keys) if (Array.isArray(data?.[key])) return data[key];
   return [];
+}
+
+function normalizeUserId(value) {
+  const text = String(value || '').trim().toLowerCase();
+  if (!text) return '';
+  try {
+    return canonicalUuid(text, 'user_id');
+  } catch {
+    return text;
+  }
+}
+
+function normalizeUser(raw) {
+  const source = raw || {};
+  return {
+    ...source,
+    id: normalizeUserId(source.id || source.user_id || source.user?.id),
+    username: source.username || source.user?.username || ''
+  };
+}
+
+function rememberUsers(users) {
+  for (const raw of users || []) {
+    const user = normalizeUser(raw);
+    if (user.id && user.username) state.userDirectory.set(user.id, user.username);
+  }
+}
+
+function knownUsernameById(userId) {
+  const normalized = normalizeUserId(userId);
+  if (!normalized) return '';
+  if (normalized === normalizeUserId(state.user?.id) && state.user?.username) return state.user.username;
+  return state.userDirectory.get(normalized) ||
+    state.users.find(user => normalizeUserId(user.id) === normalized)?.username ||
+    state.activeMembers.find(member => member.user_id === normalized)?.username ||
+    '';
+}
+
+function resolveUsernames(userIds) {
+  const ids = [...new Set((userIds || []).map(normalizeUserId).filter(Boolean))];
+  const missing = ids.filter(id => !knownUsernameById(id) && !state.unresolvedUserIds.has(id));
+  if (!missing.length) return Promise.resolve(false);
+  const promise = new Promise((resolve, reject) => {
+    state.userLookupQueue.push({ ids: new Set(missing), resolve, reject });
+  });
+  void processUserLookupQueue();
+  return promise;
+}
+
+async function processUserLookupQueue() {
+  if (state.userLookupProcessing) return;
+  state.userLookupProcessing = true;
+  try {
+    while (state.userLookupQueue.length) {
+      const batch = state.userLookupQueue.splice(0);
+      const ids = new Set(batch.flatMap(task => [...task.ids]));
+      try {
+        await scanUsersForLookup(ids);
+        for (const task of batch) task.resolve([...task.ids].some(id => knownUsernameById(id)));
+      } catch (error) {
+        for (const task of batch) task.reject(error);
+      }
+    }
+  } finally {
+    state.userLookupProcessing = false;
+  }
+}
+
+async function scanUsersForLookup(ids) {
+  const missingIds = () => [...ids].filter(id => !knownUsernameById(id) && !state.unresolvedUserIds.has(id));
+  const seenCursors = new Set();
+  let cursor = null;
+  while (missingIds().length && state.accessToken) {
+    const query = new URLSearchParams({ limit: '50' });
+    if (cursor) query.set('cursor', cursor);
+    const data = await api(`/users?${query}`);
+    rememberUsers(itemsOf(data, 'items', 'users'));
+    cursor = data.next_cursor || null;
+    if (!cursor) {
+      for (const id of missingIds()) state.unresolvedUserIds.add(id);
+      break;
+    }
+    if (seenCursors.has(cursor)) throw new Error('Сервер вернул повторяющийся cursor пользователей');
+    seenCursors.add(cursor);
+  }
 }
 
 function formatTime(value) {
@@ -691,6 +780,7 @@ async function performLogin(username, password) {
   }
   await deleteMeta(refreshMarkerKey());
   state.user = { ...data.user, id: responseUserId };
+  rememberUsers([state.user]);
   state.deviceId = responseDeviceId;
   state.deviceName = useStoredDevice && storedProfile?.deviceId === state.deviceId
     ? storedProfile.name || detectDeviceName()
@@ -732,6 +822,7 @@ async function restoreSession() {
   if (!profile?.user || !profile.deviceId || profile.server !== state.apiUrl) return;
   try {
     state.user = profile.user;
+    rememberUsers([state.user]);
     state.deviceId = canonicalUuid(profile.deviceId, 'device_id');
     state.deviceName = profile.deviceName || profile.name || detectDeviceName();
     await refreshAccessToken();
@@ -854,6 +945,10 @@ function clearSessionMemory() {
   state.deviceKey = null;
   state.users = [];
   state.usersCursor = null;
+  state.userDirectory = new Map();
+  state.userLookupQueue = [];
+  state.userLookupProcessing = false;
+  state.unresolvedUserIds = new Set();
   state.chats = [];
   state.activeChatId = null;
   state.activePeerId = null;
@@ -940,7 +1035,10 @@ async function loadUsers(reset = true) {
   if (state.usersQuery) query.set('q', state.usersQuery);
   if (!reset && state.usersCursor) query.set('cursor', state.usersCursor);
   const data = await api(`/users?${query}`);
-  const items = itemsOf(data, 'items', 'users').filter(user => user.id !== state.user?.id);
+  const rawItems = itemsOf(data, 'items', 'users');
+  rememberUsers(rawItems);
+  const ownUserId = normalizeUserId(state.user?.id);
+  const items = rawItems.map(normalizeUser).filter(user => user.id !== ownUserId);
   state.users = reset ? items : [...state.users, ...items.filter(item => !state.users.some(existing => existing.id === item.id))];
   state.usersCursor = data.next_cursor || null;
   els.moreUsersButton.hidden = !state.usersCursor;
@@ -1114,7 +1212,10 @@ async function resolveDirectPeer(chat) {
     const query = new URLSearchParams({ limit: '50' });
     if (cursor) query.set('cursor', cursor);
     const data = await api(`/users?${query}`);
-    const users = itemsOf(data, 'items', 'users').filter(user => user.id !== state.user?.id);
+    const rawUsers = itemsOf(data, 'items', 'users');
+    rememberUsers(rawUsers);
+    const ownUserId = normalizeUserId(state.user?.id);
+    const users = rawUsers.map(normalizeUser).filter(user => user.id !== ownUserId);
     for (const user of users) if (!state.users.some(existing => existing.id === user.id)) state.users.push(user);
     const found = await findDirectPeerInUsers(chat, users);
     if (found) {
@@ -1174,9 +1275,13 @@ async function loadGroupDetail(chatId) {
   const data = await api(`/groups/${encodeURIComponent(normalizedChatId)}`);
   const rawGroup = data.group || data.chat || data;
   const members = itemsOf(rawGroup.members, 'members', 'items').map(normalizeMember).filter(member => member.user_id && member.active);
+  try {
+    await resolveUsernames(members.map(member => member.user_id));
+  } catch (error) {
+    console.warn('Не удалось загрузить username участников группы', error.message);
+  }
   for (const member of members) {
-    if (!member.username) member.username = state.users.find(user => user.id === member.user_id)?.username || '';
-    if (member.user_id === state.user?.id && !member.username) member.username = state.user.username || '';
+    if (!member.username) member.username = knownUsernameById(member.user_id);
   }
   const existing = state.chats.find(item => item.id === normalizedChatId);
   const detail = normalizeChat({
@@ -1227,7 +1332,7 @@ function normalizeMessage(raw) {
     ...raw,
     id: raw.id || raw.message_id,
     chat_id: raw.chat_id,
-    sender_id: raw.sender_id || raw.sender,
+    sender_id: normalizeUserId(raw.sender_id || raw.sender),
     sender_device_id: raw.sender_device_id || raw.sender_device,
     created_at: raw.created_at || Date.now(),
     available: raw.available !== false,
@@ -1351,10 +1456,9 @@ function renderMessage(message) {
 }
 
 function usernameById(userId) {
-  if (userId === state.user?.id) return 'Вы';
-  return state.users.find(user => user.id === userId)?.username ||
-    state.activeMembers.find(member => member.user_id === userId)?.username ||
-    String(userId || '').slice(0, 8);
+  const normalized = normalizeUserId(userId);
+  if (normalized === normalizeUserId(state.user?.id)) return 'Вы';
+  return knownUsernameById(normalized) || String(userId || '').slice(0, 8);
 }
 
 async function decryptMessages(messages) {
