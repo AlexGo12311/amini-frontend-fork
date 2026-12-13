@@ -34,6 +34,8 @@ const DEFAULT_API_URL = window.location.origin.startsWith('http') ? window.locat
 const MAX_MESSAGE_CHARS = 4000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const KEYBOARD_MIN_VIEWPORT_SHRINK_PX = 120;
+const NOTICE_SUCCESS_TIMEOUT_MS = 4200;
+const NOTICE_ERROR_TIMEOUT_MS = 6500;
 const DECRYPTION_FAILURE_TEXT = 'Не удалось расшифровать сообщение';
 const COMMON_PASSWORDS = new Set(['password', 'qwerty123', '1234567890', 'password123', 'admin123', 'Str0ng!Pass_26']);
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
@@ -57,6 +59,8 @@ const state = {
   userDirectory: new Map(),
   userLookupQueue: [],
   userLookupProcessing: false,
+  directPeerResolutionPromise: null,
+  directPeerResolutionSignature: '',
   unresolvedUserIds: new Set(),
   chats: [],
   activeChatId: null,
@@ -94,6 +98,7 @@ const state = {
 };
 
 const viewportFrame = { media: null, raf: 0 };
+let noticeTimer = null;
 const els = {};
 const ids = [
   'connectionBanner', 'notice', 'bootView', 'authView', 'appView', 'connectionStatus', 'httpStatus', 'wsStatus',
@@ -395,8 +400,16 @@ function makeItemAvatar(label, online = null) {
 }
 
 function setNotice(text, isError = false) {
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
   els.notice.textContent = text || '';
   els.notice.classList.toggle('error', Boolean(text && isError));
+  if (!text) return;
+  noticeTimer = setTimeout(() => {
+    els.notice.textContent = '';
+    els.notice.classList.remove('error');
+    noticeTimer = null;
+  }, isError ? NOTICE_ERROR_TIMEOUT_MS : NOTICE_SUCCESS_TIMEOUT_MS);
 }
 
 function showError(error, target = null) {
@@ -430,6 +443,10 @@ function normalizeUser(raw) {
     id: normalizeUserId(source.id || source.user_id || source.user?.id),
     username: source.username || source.user?.username || ''
   };
+}
+
+function looksLikeUuid(value) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || ''));
 }
 
 function rememberUsers(users) {
@@ -1234,6 +1251,7 @@ async function loadChats() {
   const previous = new Map(state.chats.map(chat => [chat.id, chat]));
   state.chats = itemsOf(data, 'items', 'chats').map(raw => {
     const chat = normalizeChat(raw);
+    rememberUsers(chat.members);
     const old = previous.get(chat.id);
     if (old) {
       if (!chat.peer_id) chat.peer_id = old.peer_id;
@@ -1244,6 +1262,96 @@ async function loadChats() {
   }).filter(chat => chat.id);
   renderChats();
   updateDocumentTitle();
+  scheduleDirectChatPeerResolution();
+}
+
+function unresolvedDirectPeerChats() {
+  return state.chats.filter(chat => chat.type === 'direct' && !chat.peer_id);
+}
+
+async function matchDirectChatsWithUsers(users) {
+  const unresolved = unresolvedDirectPeerChats();
+  if (!unresolved.length || !state.user?.id) return false;
+  let changed = false;
+  const ownUserId = normalizeUserId(state.user.id);
+  for (const raw of users || []) {
+    const user = normalizeUser(raw);
+    if (!user.id || user.id === ownUserId) continue;
+    let chatId = null;
+    try {
+      chatId = await directChatId(state.user.id, user.id);
+    } catch {
+      continue;
+    }
+    const chat = unresolved.find(item => !item.peer_id && item.id === chatId);
+    if (!chat) continue;
+    chat.peer_id = user.id;
+    rememberUsers([user]);
+    changed = true;
+  }
+  return changed;
+}
+
+async function performDirectChatPeerResolution() {
+  let changed = await matchDirectChatsWithUsers(state.users);
+  let cursor = null;
+  for (let page = 0; page < 20 && unresolvedDirectPeerChats().length && state.accessToken; page += 1) {
+    const query = new URLSearchParams({ limit: '50' });
+    if (cursor) query.set('cursor', cursor);
+    const data = await api(`/users?${query}`);
+    const rawUsers = itemsOf(data, 'items', 'users');
+    rememberUsers(rawUsers);
+    const ownUserId = normalizeUserId(state.user?.id);
+    const users = rawUsers.map(normalizeUser).filter(user => user.id !== ownUserId);
+    for (const user of users) {
+      if (!state.users.some(existing => existing.id === user.id)) state.users.push(user);
+    }
+    changed = await matchDirectChatsWithUsers(users) || changed;
+    if (changed) renderChats();
+    cursor = data.next_cursor || null;
+    if (!cursor) break;
+  }
+  const peerIds = state.chats
+    .filter(chat => chat.type === 'direct' && chat.peer_id)
+    .map(chat => chat.peer_id);
+  if (peerIds.length) {
+    try {
+      changed = await resolveUsernames(peerIds) || changed;
+    } catch (error) {
+      console.warn('Не удалось загрузить username собеседников', error.message);
+    }
+  }
+  return changed;
+}
+
+async function resolveDirectChatPeers() {
+  if (state.directPeerResolutionPromise) return state.directPeerResolutionPromise;
+  state.directPeerResolutionPromise = performDirectChatPeerResolution().finally(() => {
+    state.directPeerResolutionPromise = null;
+  });
+  return state.directPeerResolutionPromise;
+}
+
+function scheduleDirectChatPeerResolution() {
+  const missingPeerKey = unresolvedDirectPeerChats().map(chat => chat.id).sort().join('|');
+  const missingNameKey = state.chats
+    .filter(chat => chat.type === 'direct' && chat.peer_id && !knownUsernameById(chat.peer_id))
+    .map(chat => chat.peer_id)
+    .sort()
+    .join('|');
+  if (!missingPeerKey && !missingNameKey) return;
+  const signature = `${missingPeerKey}#${missingNameKey}`;
+  if (state.directPeerResolutionSignature === signature) return;
+  state.directPeerResolutionSignature = signature;
+  void resolveDirectChatPeers().then(changed => {
+    if (!changed) return;
+    renderChats();
+    renderUsers();
+    if (activeChat()?.type === 'direct') renderChatHeader();
+  }).catch(error => {
+    state.directPeerResolutionSignature = '';
+    console.warn('Не удалось определить собеседников direct-чатов', error.message);
+  });
 }
 
 function renderChats() {
@@ -1285,7 +1393,8 @@ function chatDisplayName(chat) {
   if (chat.type === 'group') return chat.title || 'Группа';
   const peer = state.users.find(user => user.id === chat.peer_id);
   const memberName = chat.members?.find(member => member.user_id === chat.peer_id)?.username;
-  return peer?.username || memberName || knownUsernameById(chat.peer_id) || chat.title || `Личный чат ${String(chat.id).slice(0, 8)}`;
+  const usableTitle = chat.title && !looksLikeUuid(chat.title) ? chat.title : '';
+  return peer?.username || memberName || knownUsernameById(chat.peer_id) || usableTitle || 'Личный чат';
 }
 
 function activeChat() {
@@ -1352,25 +1461,11 @@ async function resolveDirectPeer(chat) {
   }
   const directInMemory = await findDirectPeerInUsers(chat, state.users);
   if (directInMemory) return directInMemory;
-  let cursor = null;
-  for (let page = 0; page < 20; page += 1) {
-    const query = new URLSearchParams({ limit: '50' });
-    if (cursor) query.set('cursor', cursor);
-    const data = await api(`/users?${query}`);
-    const rawUsers = itemsOf(data, 'items', 'users');
-    rememberUsers(rawUsers);
-    const ownUserId = normalizeUserId(state.user?.id);
-    const users = rawUsers.map(normalizeUser).filter(user => user.id !== ownUserId);
-    for (const user of users) if (!state.users.some(existing => existing.id === user.id)) state.users.push(user);
-    const found = await findDirectPeerInUsers(chat, users);
-    if (found) {
-      renderUsers();
-      return found;
-    }
-    cursor = data.next_cursor || null;
-    if (!cursor) break;
-  }
-  return null;
+  await resolveDirectChatPeers().catch(error => {
+    console.warn('Не удалось определить собеседника direct-чата', error.message);
+    return false;
+  });
+  return chat.peer_id || null;
 }
 
 async function findDirectPeerInUsers(chat, users) {
@@ -1501,16 +1596,33 @@ function normalizeMessage(raw) {
   };
 }
 
+const MESSAGE_MERGE_COMPARE_FIELDS = [
+  'id', 'chat_id', 'sender_id', 'sender_device_id', 'client_msg_id', 'type', 'created_at',
+  'available', 'status', 'pending', 'failed', 'localOwn', 'localPlaintext', 'seq'
+];
+
+function sameMessageForRender(first, second) {
+  return MESSAGE_MERGE_COMPARE_FIELDS.every(field => (first[field] ?? null) === (second[field] ?? null));
+}
+
 function mergeMessages(chatId, messages) {
   const list = state.messages[chatId] || (state.messages[chatId] = []);
+  const result = { added: 0, changed: 0 };
   for (const message of messages) {
     if (!message.id) continue;
     const index = list.findIndex(item => item.id === message.id ||
       (message.client_msg_id && item.client_msg_id === message.client_msg_id && item.sender_device_id === message.sender_device_id));
-    if (index >= 0) list[index] = { ...list[index], ...message, pending: false };
-    else list.push(message);
+    if (index >= 0) {
+      const merged = { ...list[index], ...message, pending: false };
+      if (!sameMessageForRender(list[index], merged)) result.changed += 1;
+      list[index] = merged;
+    } else {
+      list.push(message);
+      result.added += 1;
+    }
   }
   list.sort((a, b) => (a.created_at - b.created_at) || ((a.seq || 0) - (b.seq || 0)));
+  return result;
 }
 
 function renderChatHeader() {
@@ -1616,23 +1728,69 @@ async function openEncryptionDetails() {
   }
 }
 
+function messageRenderKey(message) {
+  return `message:${message.client_msg_id || message.id}`;
+}
+
+function renderKeyedChildren(box, entries) {
+  const existing = new Map();
+  for (const child of [...box.children]) {
+    if (child.dataset.renderKey) existing.set(child.dataset.renderKey, child);
+  }
+  const wanted = new Set();
+  let current = box.firstChild;
+  for (const entry of entries) {
+    wanted.add(entry.key);
+    let child = existing.get(entry.key) || null;
+    if (child) {
+      existing.delete(entry.key);
+      if (entry.update) entry.update(child);
+    } else {
+      child = entry.create();
+      child.dataset.renderKey = entry.key;
+    }
+    if (child === current) current = current.nextSibling;
+    else box.insertBefore(child, current);
+  }
+  for (const child of [...box.children]) {
+    if (!wanted.has(child.dataset.renderKey)) child.remove();
+  }
+}
+
 function renderMessages(scrollToEnd = false) {
   const chat = activeChat();
   const box = els.messages;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 100;
-  box.replaceChildren();
   els.sendButton.disabled = !chat;
+  const entries = [];
   if (!chat) {
-    box.append(node('div', 'empty-state', 'Выберите чат или пользователя'));
-    return;
+    entries.push({
+      key: 'empty:no-chat',
+      create: () => node('div', 'empty-state', 'Выберите чат или пользователя')
+    });
+  } else {
+    if (state.hasMore[chat.id]) {
+      entries.push({
+        key: 'load-more',
+        create: () => makeButton('Загрузить более старые сообщения', () => void loadOlderMessages(), 'load-more')
+      });
+    }
+    const list = state.messages[chat.id] || [];
+    if (!list.length) {
+      entries.push({
+        key: 'empty:no-messages',
+        create: () => node('div', 'empty-state', 'Сообщений пока нет')
+      });
+    }
+    for (const message of list) {
+      entries.push({
+        key: messageRenderKey(message),
+        create: () => renderMessage(message),
+        update: item => renderMessage(message, item)
+      });
+    }
   }
-  if (state.hasMore[chat.id]) {
-    const loadMore = makeButton('Загрузить более старые сообщения', () => void loadOlderMessages(), 'load-more');
-    box.append(loadMore);
-  }
-  const list = state.messages[chat.id] || [];
-  if (!list.length) box.append(node('div', 'empty-state', 'Сообщений пока нет'));
-  for (const message of list) box.append(renderMessage(message));
+  renderKeyedChildren(box, entries);
   if (scrollToEnd || nearBottom) box.scrollTop = box.scrollHeight;
   updateComposer();
 }
@@ -1654,23 +1812,40 @@ function deliveryStatusIcon(status) {
   return '✓';
 }
 
-function renderMessage(message) {
+function renderMessage(message, item = node('article')) {
   const chat = activeChat();
   const own = message.sender_id === state.user?.id || message.localOwn;
+  const author = chat?.type === 'group' && !own ? usernameById(message.sender_id) : '';
+  const text = state.plaintext[message.id] || message.localPlaintext ||
+    (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
+  const status = message.pending ? 'pending' : message.failed ? 'failed' : (message.status || 'sent');
+  const hasFile = Boolean(message.type === 'file' && state.fileMeta[message.id]);
+  const signature = JSON.stringify([
+    message.id || message.client_msg_id,
+    own,
+    author,
+    text,
+    status,
+    Boolean(message.pending),
+    Boolean(message.failed),
+    hasFile,
+    message.type || '',
+    message.created_at || 0,
+    message.seq || 0,
+    message.available !== false
+  ]);
+  if (item.dataset.renderSignature === signature) return item;
+  item.dataset.renderSignature = signature;
   const classes = ['message'];
   if (own) classes.push('own');
   if (message.pending) classes.push('pending');
   if (message.failed) classes.push('failed');
-  const item = node('article', classes.join(' '));
+  item.className = classes.join(' ');
   item.dataset.messageId = message.id || message.client_msg_id;
-  if (chat?.type === 'group' && !own) {
-    item.append(node('div', 'message-author', usernameById(message.sender_id)));
-  }
-  const text = state.plaintext[message.id] || message.localPlaintext ||
-    (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
-  const body = node('div', 'message-text', text);
-  item.append(body);
-  if (message.type === 'file' && state.fileMeta[message.id]) {
+  item.replaceChildren();
+  if (author) item.append(node('div', 'message-author', author));
+  item.append(node('div', 'message-text', text));
+  if (hasFile) {
     item.append(makeButton('Скачать файл', () => void downloadFile(message), 'file-download'));
   }
   const meta = node('div', 'message-meta');
@@ -1678,7 +1853,6 @@ function renderMessage(message) {
   timeNode.title = `${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`;
   meta.append(timeNode);
   if (own) {
-    const status = message.pending ? 'pending' : message.failed ? 'failed' : (message.status || 'sent');
     const statusNode = node('span', `message-status status-${status}`, deliveryStatusIcon(status));
     statusNode.title = status;
     meta.append(statusNode);
@@ -1696,19 +1870,30 @@ function usernameById(userId) {
   return knownUsernameById(normalized) || String(userId || '').slice(0, 8);
 }
 
+function updateRenderedMessage(message) {
+  if (message.chat_id !== state.activeChatId) return false;
+  const key = messageRenderKey(message);
+  const item = [...els.messages.children].find(child => child.dataset.renderKey === key);
+  if (!item) return false;
+  renderMessage(message, item);
+  return true;
+}
+
 async function decryptMessages(messages) {
   await Promise.all(messages.map(message => decryptMessage(message).catch(() => null)));
 }
 
 async function decryptMessage(message) {
-  if (!message?.id || state.plaintext[message.id] || message.available === false || !message.key) return;
+  if (!message?.id || state.plaintext[message.id] || message.available === false || !message.key) return false;
   try {
     const entries = await decryptionKeyEntries();
     const decrypted = await decryptMessageWithKeys(message, entries);
     await applyDecodedMessage(message, decrypted.payload);
+    return true;
   } catch (error) {
     console.warn('Не удалось расшифровать сообщение', message.id, error.message);
     state.plaintext[message.id] = DECRYPTION_FAILURE_TEXT;
+    return true;
   }
 }
 
@@ -2584,21 +2769,22 @@ async function handleMessageSaved(payload) {
 async function processIncomingMessage(payload, eventType = 'message') {
   const message = normalizeMessage(payload);
   if (!message.id || !message.chat_id) return;
-  mergeMessages(message.chat_id, [message]);
-  await decryptMessage(message);
+  const mergeResult = mergeMessages(message.chat_id, [message]);
+  const decrypted = await decryptMessage(message);
   if (eventType === 'message') {
     try { sendWs('ack', { message_id: message.id }); } catch { /* будет повторная синхронизация */ }
   }
+  const chat = state.chats.find(item => item.id === message.chat_id);
   if (message.chat_id === state.activeChatId) {
-    renderMessages(true);
-    markActiveChatRead();
-  } else {
+    if (mergeResult.added || mergeResult.changed || decrypted) renderMessages(Boolean(mergeResult.added));
+    if (mergeResult.added || Number(chat?.unread_count || 0) > 0) markActiveChatRead();
+  } else if (mergeResult.added) {
     incrementUnread(message.chat_id);
   }
-  const muted = state.chats.find(chat => chat.id === message.chat_id)?.notifications_muted;
+  const muted = chat?.notifications_muted;
   const mention = (message.mentions || []).includes(state.user?.id);
-  if (eventType === 'message' && (!muted || mention)) notifyUser('Новое сообщение', message.chat_id, mention);
-  scheduleChatsReload();
+  if (mergeResult.added && eventType === 'message' && (!muted || mention)) notifyUser('Новое сообщение', message.chat_id, mention);
+  if (mergeResult.added || mergeResult.changed) scheduleChatsReload();
 }
 
 async function retryPendingAfterKeyMismatch(pending) {
@@ -2668,15 +2854,15 @@ async function findPendingInHistory(chat, pending) {
 function applyStatusUpdate(payload) {
   const list = state.messages[payload.chat_id] || [];
   const message = list.find(item => item.id === payload.message_id);
-  if (message) {
-    const rank = { sent: 0, delivered: 1, read: 2 };
-    if ((rank[payload.status] || 0) >= (rank[message.status] || 0)) {
-      message.status = payload.status;
-      message.status_by = payload.by;
-    }
-    if (payload.chat_id === state.activeChatId) renderMessages();
+  if (!message) return;
+  const rank = { sent: 0, delivered: 1, read: 2 };
+  const changed = (rank[payload.status] || 0) > (rank[message.status] || 0);
+  if (changed) {
+    message.status = payload.status;
+    message.status_by = payload.by;
+    if (payload.chat_id === state.activeChatId && !updateRenderedMessage(message)) renderMessages();
+    scheduleChatsReload();
   }
-  scheduleChatsReload();
 }
 
 function updateUnread(chatId, count) {
