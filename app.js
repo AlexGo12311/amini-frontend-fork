@@ -95,8 +95,8 @@ const ids = [
   'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
   'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
   'devicesPanel', 'settingsPanel', 'adminPanel', 'newGroupButton', 'chatList', 'userSearch', 'userList',
-  'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus', 'vapidKeyInput',
-  'saveVapidButton', 'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
+  'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus',
+  'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
   'deleteBackupButton', 'backupStatus', 'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus',
   'exportDataButton', 'deleteAccountButton', 'privacyStatus', 'refreshAdminButton', 'adminUsers', 'auditEventType',
   'auditRequestId', 'loadAuditButton', 'verifyAuditButton', 'loadMetricsButton', 'auditOutput', 'auditList',
@@ -157,7 +157,6 @@ function bindEvents() {
   els.messageSearch.addEventListener('input', debounce(searchLocalMessages, 250));
   els.refreshDevicesButton.addEventListener('click', () => void loadDevices(true));
   els.notificationsButton.addEventListener('click', () => void togglePushNotifications());
-  els.saveVapidButton.addEventListener('click', () => void saveVapidKey());
   els.createBackupButton.addEventListener('click', () => void createBackup());
   els.restoreBackupButton.addEventListener('click', () => void restoreBackup());
   els.deleteBackupButton.addEventListener('click', () => void deleteBackup());
@@ -2741,21 +2740,39 @@ async function togglePushNotifications() {
     const permission = await Notification.requestPermission();
     if (permission !== 'granted') throw new Error('Разрешение на уведомления не выдано');
     const registration = await navigator.serviceWorker.ready;
-    const vapidKey = await getMeta('vapidPublicKey');
-    const options = { userVisibleOnly: true };
-    if (vapidKey) options.applicationServerKey = urlBase64ToUint8Array(vapidKey);
-    const subscription = await registration.pushManager.subscribe(options);
-    const json = subscription.toJSON();
-    await api('/push/subscribe', {
-      method: 'POST',
-      body: { endpoint: json.endpoint, keys: json.keys }
-    });
-    state.pushSubscription = subscription;
+    const pushConfig = await api('/push/config');
+    if (!pushConfig.enabled) {
+      els.pushStatus.textContent = 'Web Push отключён на сервере';
+      return;
+    }
+    const applicationServerKey = vapidPublicKeyBytes(pushConfig.vapid_public_key);
+    state.pushSubscription = await subscribePush(registration, applicationServerKey);
     els.pushStatus.textContent = 'Push включён';
     updatePushButton();
   } catch (error) {
     showError(error);
   }
+}
+
+async function subscribePush(registration, applicationServerKey) {
+  let subscription = await registration.pushManager.getSubscription();
+  if (subscription && !pushSubscriptionHasKey(subscription, applicationServerKey)) {
+    await subscription.unsubscribe();
+    subscription = null;
+  }
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey
+    });
+  }
+  const json = subscription.toJSON();
+  if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) throw new Error('Браузер вернул неполную Push-подписку');
+  await api('/push/subscribe', {
+    method: 'POST',
+    body: { endpoint: json.endpoint, keys: json.keys }
+  });
+  return subscription;
 }
 
 function updatePushButton() {
@@ -2768,10 +2785,26 @@ async function refreshPushState() {
     els.notificationsButton.disabled = true;
     return;
   }
+  els.notificationsButton.disabled = false;
   try {
-    els.vapidKeyInput.value = await getMeta('vapidPublicKey') || '';
     const registration = await navigator.serviceWorker.ready;
     state.pushSubscription = await registration.pushManager.getSubscription();
+    const pushConfig = await api('/push/config');
+    if (!pushConfig.enabled) {
+      els.pushStatus.textContent = state.pushSubscription
+        ? 'Push включён в браузере, но Web Push отключён на сервере'
+        : 'Web Push отключён на сервере';
+      els.notificationsButton.disabled = !state.pushSubscription;
+      updatePushButton();
+      return;
+    }
+    const applicationServerKey = vapidPublicKeyBytes(pushConfig.vapid_public_key);
+    const currentKey = state.pushSubscription ? pushSubscriptionKeyBytes(state.pushSubscription) : null;
+    if (currentKey && !constantTimeEqualBytes(currentKey, applicationServerKey)) {
+      els.pushStatus.textContent = 'Обновление Push-подписки…';
+      state.pushSubscription = await subscribePush(registration, applicationServerKey);
+    }
+    els.notificationsButton.disabled = false;
     els.pushStatus.textContent = state.pushSubscription ? 'Push включён' : 'Push отключён';
   } catch {
     els.pushStatus.textContent = 'Не удалось проверить состояние Push';
@@ -2779,15 +2812,32 @@ async function refreshPushState() {
   updatePushButton();
 }
 
+function pushSubscriptionKeyBytes(subscription) {
+  const key = subscription.options?.applicationServerKey;
+  if (!key) return null;
+  if (key instanceof ArrayBuffer) return new Uint8Array(key);
+  if (ArrayBuffer.isView(key)) return new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+  return null;
+}
+
+function pushSubscriptionHasKey(subscription, applicationServerKey) {
+  const keyBytes = pushSubscriptionKeyBytes(subscription);
+  return Boolean(keyBytes) && constantTimeEqualBytes(keyBytes, applicationServerKey);
+}
+
+function vapidPublicKeyBytes(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error('Backend вернул некорректный VAPID public key');
+  }
+  const bytes = urlBase64ToUint8Array(value);
+  if (bytes.length !== 65 || bytes[0] !== 4) throw new Error('Backend вернул некорректный VAPID public key');
+  return bytes;
+}
+
 function urlBase64ToUint8Array(value) {
   const padding = '='.repeat((4 - value.length % 4) % 4);
   const base64 = (value + padding).replace(/-/g, '+').replace(/_/g, '/');
   return base64ToBytes(base64);
-}
-
-async function saveVapidKey() {
-  await setMeta('vapidPublicKey', els.vapidKeyInput.value.trim());
-  els.pushStatus.textContent = 'VAPID key сохранён';
 }
 
 async function loadDevices(showErrors = true) {
