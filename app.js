@@ -106,7 +106,7 @@ const ids = [
   'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
   'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
   'devicesPanel', 'settingsPanel', 'adminPanel', 'newChatButton', 'chatSearch', 'chatList', 'userSearch', 'userList',
-  'createGroupSideButton', 'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus',
+  'createGroupSideButton', 'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsToggle', 'pushStatus',
   'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
   'deleteBackupButton', 'backupStatus', 'refreshBackupsButton', 'backupList', 'backupListStatus',
   'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus', 'themeLightButton', 'themeDarkButton',
@@ -190,7 +190,7 @@ function bindEvents() {
   els.convertLongButton.addEventListener('click', () => void sendLongTextAsFile());
   els.messageSearch.addEventListener('input', debounce(searchLocalMessages, 250));
   els.refreshDevicesButton.addEventListener('click', () => void loadDevices(true));
-  els.notificationsButton.addEventListener('click', () => void togglePushNotifications());
+  els.notificationsToggle.addEventListener('change', () => void setPushEnabled(els.notificationsToggle.checked));
   els.themeLightButton.addEventListener('click', () => applyTheme('light'));
   els.themeDarkButton.addEventListener('click', () => applyTheme('dark'));
   els.createBackupButton.addEventListener('click', () => void createBackup());
@@ -3173,30 +3173,32 @@ function playNotificationSound(mention = false) {
   }
 }
 
-async function togglePushNotifications() {
+async function setPushEnabled(enabled) {
+  els.notificationsToggle.disabled = true;
   try {
-    if (state.pushSubscription) {
-      await state.pushSubscription.unsubscribe();
-      await api('/push/subscribe', { method: 'DELETE' }).catch(() => null);
-      state.pushSubscription = null;
-      els.pushStatus.textContent = 'Push отключён';
-      updatePushButton();
-      return;
+    if (!enabled) {
+      if (state.pushSubscription) {
+        await state.pushSubscription.unsubscribe();
+        await api('/push/subscribe', { method: 'DELETE' }).catch(() => null);
+        state.pushSubscription = null;
+      }
+    } else if (!state.pushSubscription) {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') throw new Error('Разрешение на уведомления не выдано');
+      const registration = await navigator.serviceWorker.ready;
+      const pushConfig = await api('/push/config');
+      if (pushConfig.enabled) {
+        const applicationServerKey = vapidPublicKeyBytes(pushConfig.vapid_public_key);
+        state.pushSubscription = await subscribePush(registration, applicationServerKey);
+      }
     }
-    const permission = await Notification.requestPermission();
-    if (permission !== 'granted') throw new Error('Разрешение на уведомления не выдано');
-    const registration = await navigator.serviceWorker.ready;
-    const pushConfig = await api('/push/config');
-    if (!pushConfig.enabled) {
-      els.pushStatus.textContent = 'Web Push отключён на сервере';
-      return;
-    }
-    const applicationServerKey = vapidPublicKeyBytes(pushConfig.vapid_public_key);
-    state.pushSubscription = await subscribePush(registration, applicationServerKey);
-    els.pushStatus.textContent = 'Push включён';
-    updatePushButton();
   } catch (error) {
     showError(error);
+  } finally {
+    await refreshPushState().catch(() => {
+      els.notificationsToggle.disabled = false;
+      updatePushToggle();
+    });
   }
 }
 
@@ -3221,17 +3223,17 @@ async function subscribePush(registration, applicationServerKey) {
   return subscription;
 }
 
-function updatePushButton() {
-  els.notificationsButton.textContent = state.pushSubscription ? 'Отключить уведомления' : 'Включить уведомления';
+function updatePushToggle() {
+  els.notificationsToggle.checked = Boolean(state.pushSubscription);
 }
 
 async function refreshPushState() {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     els.pushStatus.textContent = 'Web Push не поддерживается браузером';
-    els.notificationsButton.disabled = true;
+    els.notificationsToggle.disabled = true;
     return;
   }
-  els.notificationsButton.disabled = false;
+  els.notificationsToggle.disabled = false;
   try {
     const registration = await navigator.serviceWorker.ready;
     state.pushSubscription = await registration.pushManager.getSubscription();
@@ -3240,8 +3242,8 @@ async function refreshPushState() {
       els.pushStatus.textContent = state.pushSubscription
         ? 'Push включён в браузере, но Web Push отключён на сервере'
         : 'Web Push отключён на сервере';
-      els.notificationsButton.disabled = !state.pushSubscription;
-      updatePushButton();
+      els.notificationsToggle.disabled = !state.pushSubscription;
+      updatePushToggle();
       return;
     }
     const applicationServerKey = vapidPublicKeyBytes(pushConfig.vapid_public_key);
@@ -3250,12 +3252,12 @@ async function refreshPushState() {
       els.pushStatus.textContent = 'Обновление Push-подписки…';
       state.pushSubscription = await subscribePush(registration, applicationServerKey);
     }
-    els.notificationsButton.disabled = false;
+    els.notificationsToggle.disabled = false;
     els.pushStatus.textContent = state.pushSubscription ? 'Push включён' : 'Push отключён';
   } catch {
     els.pushStatus.textContent = 'Не удалось проверить состояние Push';
   }
-  updatePushButton();
+  updatePushToggle();
 }
 
 function pushSubscriptionKeyBytes(subscription) {

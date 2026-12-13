@@ -119,7 +119,6 @@ h1, h2, h3, p { margin-top: 0; }
 h1 { margin-bottom: 8px; font-size: 34px; letter-spacing: -.5px; }
 h2 { margin-bottom: 4px; font-size: 18px; }
 h3 { margin: 14px 0 8px; font-size: 15px; }
-summary { min-height: 40px; cursor: pointer; font-weight: 650; }
 
 button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
   fill: none;
@@ -567,15 +566,43 @@ body.keyboard-open #connectionBanner:not([hidden]) ~ .app-shell {
 .compact-list .item-card { min-height: 44px; padding: 8px; }
 
 /* ===== Settings, devices, admin ===== */
-.settings-panel details {
+.settings-block {
   border: 1px solid var(--border);
   border-radius: 13px;
   background: var(--surface-container);
   margin-bottom: 9px;
-  padding: 4px 11px 11px;
+  padding: 12px 11px 11px;
 }
-.settings-panel details > *:not(summary) { margin-top: 8px; }
-.settings-panel summary { padding: 6px 0; }
+.settings-block > *:not(.settings-heading) { margin-top: 8px; }
+.settings-heading { margin: 0; font-size: 15px; font-weight: 650; }
+.switch-row { display: flex; align-items: center; gap: 10px; cursor: pointer; color: var(--text); }
+.switch-row input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch-track {
+  position: relative;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background .15s ease;
+}
+.switch-track::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+  transition: transform .15s ease;
+}
+.switch-row input:checked + .switch-track { background: var(--accent); }
+.switch-row input:checked + .switch-track::after { transform: translateX(18px); }
+.switch-row input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch-row input:disabled + .switch-track { opacity: .5; }
+.switch-row input:disabled ~ span:last-child { opacity: .6; }
 .theme-mode-toggle { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .mode-btn.active {
   border-color: var(--accent);

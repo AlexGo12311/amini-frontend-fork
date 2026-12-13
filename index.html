@@ -138,8 +138,38 @@
         </section>
 
         <section id="settingsPanel" role="tabpanel" class="side-panel padded-panel settings-panel" hidden>
-          <details open>
-            <summary>Ключи устройства</summary>
+          <section class="settings-block">
+            <h3 class="settings-heading">Уведомления</h3>
+            <label class="switch-row">
+              <input id="notificationsToggle" type="checkbox" role="switch">
+              <span class="switch-track" aria-hidden="true"></span>
+              <span>Push-уведомления</span>
+            </label>
+            <p id="pushStatus" class="muted"></p>
+          </section>
+
+          <section class="settings-block">
+            <h3 class="settings-heading">Внешний вид</h3>
+            <div class="theme-mode-toggle" role="group" aria-label="Тема интерфейса">
+              <button id="themeLightButton" type="button" class="mode-btn" aria-pressed="true">Светлая</button>
+              <button id="themeDarkButton" type="button" class="mode-btn" aria-pressed="false">Тёмная</button>
+            </div>
+          </section>
+
+          <section class="settings-block">
+            <h3 class="settings-heading">Смена пароля</h3>
+            <label>Текущий пароль
+              <input id="currentPassword" type="password" autocomplete="current-password">
+            </label>
+            <label>Новый пароль
+              <input id="newPassword" type="password" autocomplete="new-password">
+            </label>
+            <button id="changePasswordButton" type="button">Сменить пароль</button>
+            <p id="passwordStatus" class="muted"></p>
+          </section>
+
+          <section class="settings-block">
+            <h3 class="settings-heading">Ключи устройства</h3>
             <label class="check-row">
               <input id="deleteKeysOnLogout" type="checkbox">
               <span>Удалять ключи при выходе</span>
@@ -159,40 +189,14 @@
               <button id="deleteBackupButton" type="button">Удалить</button>
             </div>
             <p id="backupStatus" class="muted"></p>
-          </details>
+          </section>
 
-          <details open>
-            <summary>Уведомления</summary>
-            <button id="notificationsButton" type="button" class="wide-button">Включить уведомления</button>
-            <p id="pushStatus" class="muted"></p>
-          </details>
-
-          <details>
-            <summary>Внешний вид</summary>
-            <div class="theme-mode-toggle" role="group" aria-label="Тема интерфейса">
-              <button id="themeLightButton" type="button" class="mode-btn" aria-pressed="true">Светлая</button>
-              <button id="themeDarkButton" type="button" class="mode-btn" aria-pressed="false">Тёмная</button>
-            </div>
-          </details>
-
-          <details>
-            <summary>Смена пароля</summary>
-            <label>Текущий пароль
-              <input id="currentPassword" type="password" autocomplete="current-password">
-            </label>
-            <label>Новый пароль
-              <input id="newPassword" type="password" autocomplete="new-password">
-            </label>
-            <button id="changePasswordButton" type="button">Сменить пароль</button>
-            <p id="passwordStatus" class="muted"></p>
-          </details>
-
-          <details>
-            <summary>Персональные данные</summary>
+          <section class="settings-block">
+            <h3 class="settings-heading">Персональные данные</h3>
             <button id="exportDataButton" type="button" class="wide-button">Экспортировать данные</button>
             <button id="deleteAccountButton" type="button" class="danger wide-button">Удалить аккаунт</button>
             <p id="privacyStatus" class="muted"></p>
-          </details>
+          </section>
 
         </section>
 
