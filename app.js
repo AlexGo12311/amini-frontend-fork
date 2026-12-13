@@ -33,6 +33,7 @@ import {
 const DEFAULT_API_URL = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:5173';
 const MAX_MESSAGE_CHARS = 4000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const KEYBOARD_MIN_VIEWPORT_SHRINK_PX = 120;
 const DECRYPTION_FAILURE_TEXT = 'Не удалось расшифровать сообщение';
 const COMMON_PASSWORDS = new Set(['password', 'qwerty123', '1234567890', 'password123', 'admin123', 'Str0ng!Pass_26']);
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
@@ -92,6 +93,7 @@ const state = {
   sideView: 'chats'
 };
 
+const viewportFrame = { media: null, raf: 0 };
 const els = {};
 const ids = [
   'connectionBanner', 'notice', 'bootView', 'authView', 'appView', 'connectionStatus', 'httpStatus', 'wsStatus',
@@ -119,6 +121,7 @@ function init() {
   cacheElements();
   bindEvents();
   initTheme();
+  initViewportFrame();
   setAuthTab('login');
   void checkHealth();
   void navigator.serviceWorker?.register('/sw.js').catch(() => null);
@@ -200,6 +203,51 @@ function bindEvents() {
     if (!document.hidden) markActiveChatRead();
   });
   window.addEventListener('online', () => connectWs());
+}
+
+function initViewportFrame() {
+  if (!window.visualViewport) return;
+  viewportFrame.media = window.matchMedia('(max-width: 980px)');
+  window.visualViewport.addEventListener('resize', scheduleViewportFrameUpdate, { passive: true });
+  window.visualViewport.addEventListener('scroll', scheduleViewportFrameUpdate, { passive: true });
+  window.addEventListener('resize', scheduleViewportFrameUpdate, { passive: true });
+  document.addEventListener('focusin', scheduleViewportFrameUpdate);
+  document.addEventListener('focusout', scheduleViewportFrameUpdate);
+  if (typeof viewportFrame.media.addEventListener === 'function') viewportFrame.media.addEventListener('change', scheduleViewportFrameUpdate);
+  else viewportFrame.media.addListener(scheduleViewportFrameUpdate);
+  updateViewportFrame();
+}
+
+function scheduleViewportFrameUpdate() {
+  if (viewportFrame.raf) return;
+  viewportFrame.raf = requestAnimationFrame(() => {
+    viewportFrame.raf = 0;
+    updateViewportFrame();
+  });
+}
+
+function updateViewportFrame() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const shrink = window.innerHeight - viewport.height;
+  const active = Boolean(viewportFrame.media?.matches) &&
+    (viewport.scale || 1) <= 1.02 &&
+    shrink >= KEYBOARD_MIN_VIEWPORT_SHRINK_PX;
+  document.body.classList.toggle('keyboard-open', active);
+  const rootStyle = document.documentElement.style;
+  if (!active) {
+    rootStyle.removeProperty('--visual-viewport-height');
+    rootStyle.removeProperty('--visual-viewport-page-left');
+    rootStyle.removeProperty('--visual-viewport-page-top');
+    rootStyle.removeProperty('--visual-viewport-offset-left');
+    rootStyle.removeProperty('--visual-viewport-offset-top');
+    return;
+  }
+  rootStyle.setProperty('--visual-viewport-height', `${Math.max(0, viewport.height)}px`);
+  rootStyle.setProperty('--visual-viewport-page-left', `${Math.max(0, viewport.pageLeft)}px`);
+  rootStyle.setProperty('--visual-viewport-page-top', `${Math.max(0, viewport.pageTop)}px`);
+  rootStyle.setProperty('--visual-viewport-offset-left', `${Math.max(0, viewport.offsetLeft)}px`);
+  rootStyle.setProperty('--visual-viewport-offset-top', `${Math.max(0, viewport.offsetTop)}px`);
 }
 
 function setAuthTab(tab) {

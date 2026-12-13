@@ -298,6 +298,17 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
   overflow: hidden;
   background: var(--surface-main);
 }
+body.keyboard-open .connection-banner {
+  transform: translate(var(--visual-viewport-offset-left, 0px), var(--visual-viewport-offset-top, 0px));
+}
+body.keyboard-open .notice { transform: translate(-50%, var(--visual-viewport-offset-top, 0px)); }
+body.keyboard-open .app-shell {
+  height: var(--visual-viewport-height);
+  transform: translate(var(--visual-viewport-page-left, 0px), var(--visual-viewport-page-top, 0px));
+}
+body.keyboard-open #connectionBanner:not([hidden]) ~ .app-shell {
+  height: calc(var(--visual-viewport-height) - 29px);
+}
 .sidebar {
   display: flex;
   min-width: 0;
