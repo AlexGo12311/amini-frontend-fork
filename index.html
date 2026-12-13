@@ -17,11 +17,13 @@
       <h1>Amini</h1>
       <p>Корпоративный защищённый обмен сообщениями с шифрованием в браузере.</p>
       <form id="apiForm" class="api-form">
-        <label>API URL
+        <label>API endpoint (same-origin proxy)
           <input id="apiUrl" type="url" required spellcheck="false">
         </label>
         <button type="submit">Применить</button>
       </form>
+      <p class="api-help muted">Для локального запуска используйте точный адрес этой страницы (например, <code>http://127.0.0.1:5173</code>, если интерфейс открыт по нему). Не указывайте <code>https://api.cdnfolder.ru</code> напрямую: браузер не отправит cross-site refresh-cookie с <code>SameSite=Strict</code>.</p>
+      <p id="apiWarning" class="field-error api-warning" hidden></p>
       <div class="status-row">
         <span id="httpStatus">HTTP: не проверен</span>
         <span id="wsStatus">WS: отключён</span>

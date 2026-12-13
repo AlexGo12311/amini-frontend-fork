@@ -115,6 +115,8 @@ summary { cursor: pointer; font-weight: 650; }
 }
 .auth-intro p { color: var(--muted); font-size: 17px; }
 .api-form { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; margin-top: 28px; }
+.api-help { max-width: 680px; margin: 7px 0 0; font-size: 12px; line-height: 1.4; }
+.api-warning { margin: 7px 0 0; white-space: pre-line; }
 .status-row { margin-top: 8px; color: var(--muted); font-size: 12px; }
 .status-row span { margin-right: 12px; }
 .auth-cards { display: grid; grid-template-columns: repeat(2, minmax(280px, 1fr)); gap: 16px; }
@@ -301,6 +303,7 @@ summary { cursor: pointer; font-weight: 650; }
 .message.failed { border-color: var(--danger); }
 .message.highlight { outline: 2px solid var(--accent); }
 .message-meta { color: var(--muted); font-size: 11px; }
+.message-author { color: var(--accent); font-weight: 700; }
 .message-text { margin-top: 4px; white-space: pre-wrap; }
 .message-status { margin-top: 4px; color: var(--muted); font-size: 11px; }
 .empty-state { margin: auto; color: var(--muted); text-align: center; }

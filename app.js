@@ -35,6 +35,10 @@ const MAX_MESSAGE_CHARS = 4000;
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const DECRYPTION_FAILURE_TEXT = 'Не удалось расшифровать сообщение';
 const COMMON_PASSWORDS = new Set(['password', 'qwerty123', '1234567890', 'password123', 'admin123', 'Str0ng!Pass_26']);
+const MULTI_PART_PUBLIC_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.au', 'net.au', 'org.au', 'co.nz', 'org.nz',
+  'co.jp', 'or.jp', 'ne.jp', 'com.br', 'com.cn', 'net.cn', 'org.cn', 'com.ru', 'net.ru', 'org.ru'
+]);
 
 const state = {
   apiUrl: initialApiUrl(),
@@ -82,7 +86,7 @@ const state = {
 
 const els = {};
 const ids = [
-  'connectionBanner', 'notice', 'authView', 'appView', 'apiForm', 'apiUrl', 'httpStatus', 'wsStatus',
+  'connectionBanner', 'notice', 'authView', 'appView', 'apiForm', 'apiUrl', 'apiWarning', 'httpStatus', 'wsStatus',
   'loginForm', 'loginUsername', 'loginPassword', 'loginNewDevice', 'loginError', 'registerForm', 'registerUsername',
   'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
   'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
@@ -105,6 +109,7 @@ function init() {
   cacheElements();
   bindEvents();
   els.apiUrl.value = state.apiUrl;
+  renderApiWarning();
   renderAuthVisibility();
   void checkHealth();
   void navigator.serviceWorker?.register('/sw.js').catch(() => null);
@@ -117,6 +122,7 @@ function cacheElements() {
 
 function bindEvents() {
   els.apiForm.addEventListener('submit', event => void onApiSubmit(event));
+  els.apiUrl.addEventListener('input', () => renderApiWarning(els.apiUrl.value));
   els.loginForm.addEventListener('submit', event => void login(event));
   els.registerForm.addEventListener('submit', event => void register(event));
   els.policyLink.addEventListener('click', () => els.policyDialog.showModal());
@@ -181,6 +187,70 @@ function normalizeApiUrl(value) {
   return `${url.origin}${path}`;
 }
 
+function isIpHostname(hostname) {
+  const value = String(hostname || '').toLowerCase();
+  return /^\d+\.\d+\.\d+\.\d+$/.test(value) || value.includes(':');
+}
+
+function isLoopbackHostname(hostname) {
+  const value = String(hostname || '').toLowerCase();
+  return value === 'localhost' || value.endsWith('.localhost') || value.startsWith('127.') || value === '::1' || value === '[::1]';
+}
+
+function approximateSiteKey(hostname) {
+  const value = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  if (!value || isIpHostname(value) || value === 'localhost' || value.endsWith('.localhost')) return value;
+  const parts = value.split('.').filter(Boolean);
+  if (parts.length <= 2) return value;
+  const suffix2 = parts.slice(-2).join('.');
+  if (MULTI_PART_PUBLIC_SUFFIXES.has(suffix2) && parts.length >= 3) return parts.slice(-3).join('.');
+  return suffix2;
+}
+
+function apiEndpointProblem(value = state.apiUrl) {
+  let target;
+  try {
+    target = new URL(normalizeApiUrl(value));
+  } catch {
+    return null;
+  }
+  const current = new URL(window.location.origin);
+  if (target.protocol === 'http:' && !isLoopbackHostname(target.hostname)) {
+    return {
+      code: 'INSECURE_HTTP_ENDPOINT',
+      message: `API endpoint ${target.origin} использует HTTP вне loopback. Backend ставит Secure refresh-cookie, поэтому браузер не будет отправлять её по обычному HTTP. Используйте HTTPS или loopback same-origin proxy.`
+    };
+  }
+  if (target.origin === current.origin) return null;
+  const sameSite = target.protocol === current.protocol && approximateSiteKey(target.hostname) === approximateSiteKey(current.hostname);
+  if (!sameSite) {
+    return {
+      code: 'CROSS_SITE_ENDPOINT',
+      message: `API endpoint ${target.origin} является cross-site для этой страницы (${current.origin}). Из-за SameSite=Strict браузер не отправит amini_refresh, и refresh вернёт TOKEN_MISSING. Укажите same-origin proxy этого frontend (обычно ${current.origin}) или используйте HTTPS reverse proxy на одном site с API.`
+    };
+  }
+  return null;
+}
+
+function incompatibleApiEndpointError() {
+  const problem = apiEndpointProblem();
+  if (!problem) return null;
+  const error = new Error(problem.message);
+  error.code = 'API_ENDPOINT_INCOMPATIBLE';
+  return error;
+}
+
+function assertCompatibleApiEndpoint() {
+  const error = incompatibleApiEndpointError();
+  if (error) throw error;
+}
+
+function renderApiWarning(value = state.apiUrl) {
+  const problem = apiEndpointProblem(value);
+  els.apiWarning.hidden = !problem;
+  els.apiWarning.textContent = problem?.message || '';
+}
+
 function debounce(fn, ms) {
   let timer = null;
   return (...args) => {
@@ -234,7 +304,11 @@ function escapeId(value) {
 async function onApiSubmit(event) {
   event.preventDefault();
   try {
-    state.apiUrl = normalizeApiUrl(els.apiUrl.value);
+    const nextApiUrl = normalizeApiUrl(els.apiUrl.value);
+    const problem = apiEndpointProblem(nextApiUrl);
+    renderApiWarning(nextApiUrl);
+    if (problem) throw new Error(problem.message);
+    state.apiUrl = nextApiUrl;
     localStorage.setItem('amini.apiUrl', state.apiUrl);
     els.apiUrl.value = state.apiUrl;
     await checkHealth();
@@ -388,6 +462,7 @@ function refreshMarkerKey() {
 }
 
 async function refreshAccessToken() {
+  assertCompatibleApiEndpoint();
   if (state.refreshPromise) return state.refreshPromise;
   state.refreshPromise = (async () => withRefreshLock(async () => {
     const markerKey = refreshMarkerKey();
@@ -419,16 +494,24 @@ async function refreshAccessToken() {
   return state.refreshPromise;
 }
 
+function refreshFailureMessage(error) {
+  if (error?.code === 'API_ENDPOINT_INCOMPATIBLE') return error.message;
+  const requestId = error instanceof ApiError && error.requestId ? ` request_id: ${error.requestId}` : '';
+  if (error instanceof ApiError && error.code === 'TOKEN_MISSING') {
+    return `Backend не получил refresh-cookie (TOKEN_MISSING) для endpoint ${state.apiUrl}. Браузер не отправляет SameSite=Strict cookie cross-site; укажите same-origin proxy этой страницы и войдите снова.${requestId}`;
+  }
+  if (error instanceof ApiError && [401, 403].includes(error.status)) {
+    return `Сессия истекла, войдите снова.${requestId}`;
+  }
+  return 'Не удалось безопасно обновить сессию. Повторное использование старой refresh-cookie запрещено, войдите снова.';
+}
+
 function handleRefreshFailure(error) {
   if (!state.accessToken) return;
   clearSessionMemory();
   void deleteMeta('sessionProfile');
   renderAuthVisibility();
-  if (error instanceof ApiError && [401, 403].includes(error.status)) {
-    setNotice('Сессия истекла, войдите снова', true);
-    return;
-  }
-  setNotice('Не удалось безопасно обновить сессию. Повторное использование старой refresh-cookie запрещено, войдите снова.', true);
+  setNotice(refreshFailureMessage(error), true);
 }
 
 function validatePassword(password, username = '') {
@@ -472,6 +555,7 @@ async function register(event) {
     return;
   }
   try {
+    assertCompatibleApiEndpoint();
     await api('/register', {
       method: 'POST',
       auth: false,
@@ -508,12 +592,64 @@ async function login(event) {
   }
 }
 
+async function findReusableDeviceProfile(usernameNormalized) {
+  const rows = await dbGetAll('meta');
+  return rows
+    .filter(row => row?.usernameNormalized === usernameNormalized && row.userId && row.deviceId)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0] || null;
+}
+
+async function migrateServerScopedState(oldServer, newServer, userId, deviceId) {
+  if (!oldServer || oldServer === newServer) return;
+  for (const entry of await dbGetAll('keyVersions')) {
+    if (entry.deviceId === deviceId && (!entry.userId || entry.userId === userId) && entry.server === oldServer) {
+      await dbPut('keyVersions', { ...entry, server: newServer });
+    }
+  }
+  const oldTrustPrefix = `${oldServer}|${userId}|${deviceId}|`;
+  const newTrustPrefix = `${newServer}|${userId}|${deviceId}|`;
+  for (const entry of await dbGetAll('trust')) {
+    if (!String(entry.id || '').startsWith(oldTrustPrefix)) continue;
+    const suffix = entry.id.slice(oldTrustPrefix.length);
+    await dbPut('trust', { ...entry, id: `${newTrustPrefix}${suffix}`, server: newServer });
+    await dbDelete('trust', entry.id);
+  }
+  for (const entry of await dbGetAll('texts')) {
+    if (entry.server !== oldServer || entry.userId !== userId || entry.deviceId !== deviceId) continue;
+    await dbPut('texts', {
+      ...entry,
+      id: `${newServer}|${userId}|${deviceId}|${entry.messageId}`,
+      server: newServer
+    });
+    await dbDelete('texts', entry.id);
+  }
+  for (const entry of await dbGetAll('pending')) {
+    if (entry.server === oldServer && entry.userId === userId && entry.deviceId === deviceId) {
+      await dbPut('pending', { ...entry, server: newServer });
+    }
+  }
+  const oldSeq = await getMeta(`lastSeq:${oldServer}:${userId}:${deviceId}`);
+  const newSeqKey = `lastSeq:${newServer}:${userId}:${deviceId}`;
+  if (oldSeq !== undefined && oldSeq !== null && !(await getMeta(newSeqKey))) await setMeta(newSeqKey, oldSeq);
+}
+
 async function performLogin(username, password) {
+  assertCompatibleApiEndpoint();
   await migrateLegacyKeys();
   const usernameNormalized = username.trim().toLowerCase();
   const profileKey = deviceProfileKey(usernameNormalized);
-  const storedProfile = await getMeta(profileKey);
+  const exactProfile = await getMeta(profileKey);
+  const storedProfile = exactProfile || await findReusableDeviceProfile(usernameNormalized);
+  const migrationSource = !exactProfile && storedProfile?.server && storedProfile.server !== state.apiUrl ? storedProfile : null;
   const useStoredDevice = Boolean(storedProfile?.deviceId) && !els.loginNewDevice.checked;
+  if (useStoredDevice && migrationSource) {
+    const approved = window.confirm(
+      `Найдено локальное устройство ${migrationSource.deviceId} для endpoint ${migrationSource.server}.\n\n` +
+      `Использовать его для ${state.apiUrl}? Подтверждайте только если оба endpoint принадлежат одному backend. ` +
+      'После подтверждения локальные ключи и доверенные отпечатки будут перенесены на новый endpoint.'
+    );
+    if (!approved) throw new Error('Вход отменён. Если нужен вход без переноса старого устройства, отметьте «Войти как новое устройство».');
+  }
   const device = useStoredDevice ? { device_id: storedProfile.deviceId } : { name: detectDeviceName() };
   let data;
   try {
@@ -573,6 +709,9 @@ async function performLogin(username, password) {
   els.loginPassword.value = '';
   els.loginNewDevice.checked = false;
   try {
+    if (useStoredDevice && migrationSource) {
+      await migrateServerScopedState(migrationSource.server, state.apiUrl, responseUserId, responseDeviceId);
+    }
     await ensureDeviceKey();
     await bootstrapAuthenticated();
   } catch (error) {
@@ -603,11 +742,7 @@ async function restoreSession() {
     clearSessionMemory();
     await deleteMeta('sessionProfile');
     renderAuthVisibility();
-    if (error instanceof ApiError && [401, 403].includes(error.status)) {
-      setNotice('Сессия истекла, войдите снова', true);
-    } else {
-      setNotice('Не удалось безопасно восстановить сессию. Войдите снова.', true);
-    }
+    setNotice(refreshFailureMessage(error), true);
     return;
   }
   try {
@@ -1182,6 +1317,7 @@ function renderMessages(scrollToEnd = false) {
 }
 
 function renderMessage(message) {
+  const chat = activeChat();
   const own = message.sender_id === state.user?.id || message.localOwn;
   const classes = ['message'];
   if (own) classes.push('own');
@@ -1189,8 +1325,14 @@ function renderMessage(message) {
   if (message.failed) classes.push('failed');
   const item = node('article', classes.join(' '));
   item.dataset.messageId = message.id || message.client_msg_id;
-  const sender = own ? 'Вы' : usernameById(message.sender_id);
-  item.append(node('div', 'message-meta', `${sender} · ${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`));
+  const meta = node('div', 'message-meta');
+  const timeMeta = `${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`;
+  if (chat?.type === 'group' && !own) {
+    meta.append(node('span', 'message-author', usernameById(message.sender_id)), document.createTextNode(` · ${timeMeta}`));
+  } else {
+    meta.textContent = timeMeta;
+  }
+  item.append(meta);
   const text = state.plaintext[message.id] || message.localPlaintext ||
     (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
   const body = node('div', 'message-text', text);
