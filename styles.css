@@ -49,7 +49,7 @@ body.dark-theme {
   --shadow-small: 0 2px 8px rgb(0 0 0 / 30%);
 }
 
-* { box-sizing: border-box; }
+* { box-sizing: border-box; touch-action: pan-x pan-y; }
 [hidden] { display: none !important; }
 
 html, body { min-height: 100%; }
@@ -168,6 +168,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
 }
 #connectionBanner:not([hidden]) ~ .app-shell {
   height: calc(100vh - 29px);
+  height: calc(100dvh - 29px);
   margin-top: 29px;
 }
 #connectionBanner:not([hidden]) ~ .auth-screen { padding-top: 58px; }
@@ -176,6 +177,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
 .boot-screen {
   display: grid;
   min-height: 100vh;
+  min-height: 100dvh;
   place-items: center;
   padding: 32px 16px;
 }
@@ -204,6 +206,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
 .auth-screen {
   display: flex;
   min-height: 100vh;
+  min-height: 100dvh;
   align-items: center;
   justify-content: center;
   overflow: auto;
@@ -291,6 +294,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
   display: grid;
   grid-template-columns: 340px minmax(0, 1fr);
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
   background: var(--surface-main);
 }
@@ -441,6 +445,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
   border-top: 1px solid var(--border);
   background: var(--surface-header);
   padding: 5px 3px 7px;
+  padding-bottom: calc(7px + env(safe-area-inset-bottom));
 }
 .side-tab {
   position: relative;
@@ -858,6 +863,7 @@ button svg, .panel-search svg, .welcome-logo svg, .welcome-action-icon svg {
   border-top: 1px solid var(--border);
   background: var(--surface-header);
   padding: 12px 16px;
+  padding-bottom: calc(12px + env(safe-area-inset-bottom));
 }
 .composer svg {
   width: 21px;
@@ -965,6 +971,8 @@ dialog::backdrop { background: rgb(10 18 28 / 45%); backdrop-filter: blur(3px); 
 .group-members input { width: auto; min-height: 20px; }
 
 @media (max-width: 980px) {
+  input, textarea, select { font-size: 16px; }
+  .auth-form input, .panel-search input, .message-search input, .composer-input textarea { font-size: 16px; }
   .app-shell { grid-template-columns: 1fr; }
   .sidebar, .chat-pane { grid-column: 1; grid-row: 1; height: 100%; min-height: 0; }
   .sidebar { width: 100%; border-right: 0; }
@@ -1018,7 +1026,7 @@ dialog::backdrop { background: rgb(10 18 28 / 45%); backdrop-filter: blur(3px); 
   .chat-actions button { padding: 5px 8px; }
   .messages { padding: 12px 9px; }
   .message { max-width: 92%; }
-  .composer { gap: 5px; padding: 8px; }
+  .composer { gap: 5px; padding: 8px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
   .composer-input textarea.meta-visible { padding-right: 48px; }
   .message-search { grid-template-columns: 1fr; }
   .side-tab { font-size: 9px; }
