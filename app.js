@@ -41,7 +41,7 @@ const MULTI_PART_PUBLIC_SUFFIXES = new Set([
 ]);
 
 const state = {
-  apiUrl: initialApiUrl(),
+  apiUrl: DEFAULT_API_URL,
   accessToken: null,
   tokenExpiresAt: 0,
   refreshTimer: null,
@@ -82,6 +82,8 @@ const state = {
   keyWarnings: {},
   devices: [],
   backupChoices: new Map(),
+  backupListLoaded: false,
+  backupListLoading: false,
   backupRestoreInProgress: false,
   capabilities: { admin: false, auditor: false },
   pushSubscription: null,
@@ -92,19 +94,20 @@ const state = {
 
 const els = {};
 const ids = [
-  'connectionBanner', 'notice', 'authView', 'appView', 'apiForm', 'apiUrl', 'apiWarning', 'httpStatus', 'wsStatus',
+  'connectionBanner', 'notice', 'authView', 'appView', 'connectionStatus', 'httpStatus', 'wsStatus',
   'loginForm', 'loginUsername', 'loginPassword', 'loginNewDevice', 'loginError', 'registerForm', 'registerUsername',
   'registerPassword', 'registerConsent', 'registerError', 'policyLink', 'policyDialog', 'closePolicyButton',
   'currentUsername', 'currentDevice', 'userAvatar', 'logoutButton', 'adminTab', 'chatsPanel', 'usersPanel',
-  'devicesPanel', 'settingsPanel', 'adminPanel', 'newGroupButton', 'chatList', 'userSearch', 'userList',
-  'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus',
+  'devicesPanel', 'settingsPanel', 'adminPanel', 'newChatButton', 'chatSearch', 'chatList', 'userSearch', 'userList',
+  'createGroupSideButton', 'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus',
   'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
-  'deleteBackupButton', 'backupStatus', 'backupDialog', 'backupForm', 'backupList', 'backupDialogError', 'cancelBackupButton',
-  'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus',
+  'deleteBackupButton', 'backupStatus', 'refreshBackupsButton', 'backupList', 'backupListStatus',
+  'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus', 'themeLightButton', 'themeDarkButton',
   'exportDataButton', 'deleteAccountButton', 'privacyStatus', 'refreshAdminButton', 'adminUsers', 'auditEventType',
   'auditRequestId', 'loadAuditButton', 'verifyAuditButton', 'loadMetricsButton', 'auditOutput', 'auditList',
-  'chatBackButton', 'chatTitle', 'chatMeta', 'chatFingerprint', 'muteChatButton', 'groupInfoButton',
-  'keyWarning', 'keyWarningText', 'trustKeysButton', 'messageSearch', 'searchStatus', 'messages',
+  'chatPane', 'welcomeScreen', 'chatBackButton', 'chatAvatar', 'chatTitle', 'chatMeta', 'chatFingerprint',
+  'searchMessagesButton', 'muteChatButton', 'groupInfoButton',
+  'keyWarning', 'keyWarningText', 'trustKeysButton', 'messageSearchBar', 'messageSearch', 'searchStatus', 'messages',
   'composerForm', 'fileInput', 'attachmentButton', 'messageInput', 'charCounter', 'convertLongButton',
   'sendButton', 'groupDialog', 'groupForm', 'groupName', 'groupMembers', 'groupError', 'cancelGroupButton',
   'detailsPane'
@@ -115,8 +118,8 @@ document.addEventListener('DOMContentLoaded', init);
 function init() {
   cacheElements();
   bindEvents();
-  els.apiUrl.value = state.apiUrl;
-  renderApiWarning();
+  initTheme();
+  setAuthTab('login');
   renderAuthVisibility();
   void checkHealth();
   void navigator.serviceWorker?.register('/sw.js').catch(() => null);
@@ -128,20 +131,36 @@ function cacheElements() {
 }
 
 function bindEvents() {
-  els.apiForm.addEventListener('submit', event => void onApiSubmit(event));
-  els.apiUrl.addEventListener('input', () => renderApiWarning(els.apiUrl.value));
+  const authTabs = [...document.querySelectorAll('.auth-tab')];
+  authTabs.forEach((button, index) => {
+    button.addEventListener('click', () => setAuthTab(button.dataset.authTab));
+    button.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      const next = authTabs[(index + (event.key === 'ArrowRight' ? 1 : authTabs.length - 1)) % authTabs.length];
+      setAuthTab(next.dataset.authTab);
+      next.focus();
+    });
+  });
+  document.querySelectorAll('[data-welcome-action]').forEach(button => {
+    button.addEventListener('click', () => openWelcomeAction(button.dataset.welcomeAction));
+  });
   els.loginForm.addEventListener('submit', event => void login(event));
   els.registerForm.addEventListener('submit', event => void register(event));
-  els.policyLink.addEventListener('click', () => els.policyDialog.showModal());
+  els.policyLink.addEventListener('click', () => { if (!els.policyDialog.open) els.policyDialog.showModal(); });
   els.closePolicyButton.addEventListener('click', () => els.policyDialog.close());
   els.logoutButton.addEventListener('click', () => void logout());
   document.querySelectorAll('.side-tab').forEach(button => button.addEventListener('click', () => setSideView(button.dataset.side)));
+  els.chatSearch.addEventListener('input', () => renderChats());
   els.userSearch.addEventListener('input', debounce(() => void searchUsers(), 250));
   els.moreUsersButton.addEventListener('click', () => void loadUsers(false));
-  els.newGroupButton.addEventListener('click', openGroupDialog);
+  els.newChatButton.addEventListener('click', openNewChatPanel);
+  els.createGroupSideButton.addEventListener('click', openGroupDialog);
   els.groupForm.addEventListener('submit', event => void createGroup(event));
   els.cancelGroupButton.addEventListener('click', () => els.groupDialog.close());
   els.chatBackButton.addEventListener('click', closeChatView);
+  els.searchMessagesButton.addEventListener('click', toggleMessageSearch);
+  els.chatFingerprint.addEventListener('click', () => void openEncryptionDetails());
   els.muteChatButton.addEventListener('click', () => void toggleMute());
   els.groupInfoButton.addEventListener('click', () => void openGroupDetails());
   els.trustKeysButton.addEventListener('click', () => void trustChangedKeys());
@@ -160,11 +179,11 @@ function bindEvents() {
   els.messageSearch.addEventListener('input', debounce(searchLocalMessages, 250));
   els.refreshDevicesButton.addEventListener('click', () => void loadDevices(true));
   els.notificationsButton.addEventListener('click', () => void togglePushNotifications());
+  els.themeLightButton.addEventListener('click', () => applyTheme('light'));
+  els.themeDarkButton.addEventListener('click', () => applyTheme('dark'));
   els.createBackupButton.addEventListener('click', () => void createBackup());
-  els.restoreBackupButton.addEventListener('click', () => void openBackupDialog());
-  els.backupForm.addEventListener('submit', event => void submitBackupRestore(event));
-  els.cancelBackupButton.addEventListener('click', () => els.backupDialog.close());
-  els.backupDialog.addEventListener('close', () => state.backupChoices.clear());
+  els.restoreBackupButton.addEventListener('click', () => void startSelectedBackupRestore());
+  els.refreshBackupsButton.addEventListener('click', () => void refreshBackupList(true));
   els.deleteBackupButton.addEventListener('click', () => void deleteBackup());
   els.changePasswordButton.addEventListener('click', () => void changePassword());
   els.exportDataButton.addEventListener('click', () => void exportData());
@@ -179,12 +198,43 @@ function bindEvents() {
   window.addEventListener('online', () => connectWs());
 }
 
-function initialApiUrl() {
-  try {
-    return normalizeApiUrl(localStorage.getItem('amini.apiUrl') || DEFAULT_API_URL);
-  } catch {
-    return DEFAULT_API_URL;
-  }
+function setAuthTab(tab) {
+  const loginActive = tab !== 'register';
+  document.querySelectorAll('.auth-tab').forEach(button => {
+    const active = button.dataset.authTab === (loginActive ? 'login' : 'register');
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  els.loginForm.hidden = !loginActive;
+  els.registerForm.hidden = loginActive;
+}
+
+function openWelcomeAction(action) {
+  if (action === 'users') openNewChatPanel();
+  else if (action === 'settings') setSideView('settings');
+  else if (action === 'group') openGroupDialog();
+}
+
+function openNewChatPanel() {
+  setSideView('users');
+  requestAnimationFrame(() => els.userSearch.focus());
+}
+
+function initTheme() {
+  let stored = 'light';
+  try { stored = localStorage.getItem('amini-theme') || 'light'; } catch { stored = 'light'; }
+  applyTheme(stored === 'dark' ? 'dark' : 'light', false);
+}
+
+function applyTheme(theme, persist = true) {
+  const dark = theme === 'dark';
+  document.body.classList.toggle('dark-theme', dark);
+  els.themeLightButton.classList.toggle('active', !dark);
+  els.themeDarkButton.classList.toggle('active', dark);
+  els.themeLightButton.setAttribute('aria-pressed', String(!dark));
+  els.themeDarkButton.setAttribute('aria-pressed', String(dark));
+  if (!persist) return;
+  try { localStorage.setItem('amini-theme', dark ? 'dark' : 'light'); } catch { /* предпочтение темы не критично */ }
 }
 
 function normalizeApiUrl(value) {
@@ -227,7 +277,7 @@ function apiEndpointProblem(value = state.apiUrl) {
   if (target.protocol === 'http:' && !isLoopbackHostname(target.hostname)) {
     return {
       code: 'INSECURE_HTTP_ENDPOINT',
-      message: `API endpoint ${target.origin} использует HTTP вне loopback. Backend ставит Secure refresh-cookie, поэтому браузер не будет отправлять её по обычному HTTP. Используйте HTTPS или loopback same-origin proxy.`
+      message: `Frontend открыт по HTTP вне loopback (${target.origin}). Backend ставит Secure refresh-cookie, поэтому браузер не будет отправлять её по обычному HTTP. Используйте HTTPS или loopback same-origin proxy.`
     };
   }
   if (target.origin === current.origin) return null;
@@ -235,7 +285,7 @@ function apiEndpointProblem(value = state.apiUrl) {
   if (!sameSite) {
     return {
       code: 'CROSS_SITE_ENDPOINT',
-      message: `API endpoint ${target.origin} является cross-site для этой страницы (${current.origin}). Из-за SameSite=Strict браузер не отправит amini_refresh, и refresh вернёт TOKEN_MISSING. Укажите same-origin proxy этого frontend (обычно ${current.origin}) или используйте HTTPS reverse proxy на одном site с API.`
+      message: `API endpoint ${target.origin} является cross-site для этой страницы (${current.origin}). Из-за SameSite=Strict браузер не отправит amini_refresh, и refresh вернёт TOKEN_MISSING. Frontend должен проксировать API через собственный same-origin endpoint.`
     };
   }
   return null;
@@ -252,12 +302,6 @@ function incompatibleApiEndpointError() {
 function assertCompatibleApiEndpoint() {
   const error = incompatibleApiEndpointError();
   if (error) throw error;
-}
-
-function renderApiWarning(value = state.apiUrl) {
-  const problem = apiEndpointProblem(value);
-  els.apiWarning.hidden = !problem;
-  els.apiWarning.textContent = problem?.message || '';
 }
 
 function debounce(fn, ms) {
@@ -280,6 +324,22 @@ function makeButton(text, onClick, className = '') {
   button.type = 'button';
   button.addEventListener('click', onClick);
   return button;
+}
+
+function avatarColor(seed) {
+  const text = String(seed || 'A');
+  let hash = 0;
+  for (const char of text) hash = ((hash << 5) - hash + char.codePointAt(0)) | 0;
+  return `hsl(${Math.abs(hash) % 360} 62% 38%)`;
+}
+
+function makeItemAvatar(label, online = null) {
+  const wrapper = node('span', 'avatar-wrapper');
+  const avatar = node('span', 'avatar item-avatar', String(label || 'A').trim().slice(0, 1).toUpperCase() || 'A');
+  avatar.style.background = avatarColor(label);
+  wrapper.append(avatar);
+  if (online !== null) wrapper.append(node('span', `presence-indicator${online ? ' online' : ''}`));
+  return wrapper;
 }
 
 function setNotice(text, isError = false) {
@@ -393,23 +453,6 @@ function formatTime(value) {
 
 function escapeId(value) {
   return CSS.escape(String(value));
-}
-
-async function onApiSubmit(event) {
-  event.preventDefault();
-  try {
-    const nextApiUrl = normalizeApiUrl(els.apiUrl.value);
-    const problem = apiEndpointProblem(nextApiUrl);
-    renderApiWarning(nextApiUrl);
-    if (problem) throw new Error(problem.message);
-    state.apiUrl = nextApiUrl;
-    localStorage.setItem('amini.apiUrl', state.apiUrl);
-    els.apiUrl.value = state.apiUrl;
-    await checkHealth();
-    setNotice('API URL сохранён. Для продолжения выполните вход.');
-  } catch (error) {
-    showError(error);
-  }
 }
 
 async function checkHealth() {
@@ -592,7 +635,7 @@ function refreshFailureMessage(error) {
   if (error?.code === 'API_ENDPOINT_INCOMPATIBLE') return error.message;
   const requestId = error instanceof ApiError && error.requestId ? ` request_id: ${error.requestId}` : '';
   if (error instanceof ApiError && error.code === 'TOKEN_MISSING') {
-    return `Backend не получил refresh-cookie (TOKEN_MISSING) для endpoint ${state.apiUrl}. Браузер не отправляет SameSite=Strict cookie cross-site; укажите same-origin proxy этой страницы и войдите снова.${requestId}`;
+    return `Backend не получил refresh-cookie (TOKEN_MISSING). Проверьте конфигурацию same-origin proxy и обратитесь к администратору сервиса.${requestId}`;
   }
   if (error instanceof ApiError && [401, 403].includes(error.status)) {
     return `Сессия истекла, войдите снова.${requestId}`;
@@ -661,6 +704,7 @@ async function register(event) {
     });
     els.registerPassword.value = '';
     els.loginUsername.value = username;
+    setAuthTab('login');
     setNotice('Регистрация завершена. Теперь войдите в систему.');
   } catch (error) {
     showError(error, els.registerError);
@@ -934,6 +978,7 @@ async function bootstrapAuthenticated() {
   await Promise.all([loadUsers(true), loadChats(), loadDevices(false)]);
   void detectAdminCapabilities();
   void refreshPushState();
+  if (state.sideView === 'settings') void refreshBackupList(false);
   await restorePendingMessages();
   connectWs();
   await syncMissingEvents();
@@ -970,6 +1015,17 @@ function clearSessionMemory() {
   state.keyWarnings = {};
   state.devices = [];
   state.backupChoices.clear();
+  state.backupListLoaded = false;
+  state.backupListLoading = false;
+  if (els.backupList) els.backupList.replaceChildren();
+  if (els.backupListStatus) els.backupListStatus.textContent = 'Список backup не загружен';
+  if (els.backupPassword) els.backupPassword.value = '';
+  if (els.currentPassword) els.currentPassword.value = '';
+  if (els.newPassword) els.newPassword.value = '';
+  if (els.messageInput) els.messageInput.value = '';
+  if (els.chatSearch) els.chatSearch.value = '';
+  if (els.userSearch) els.userSearch.value = '';
+  if (els.messageSearch) els.messageSearch.value = '';
   state.searchMatches = [];
   state.searchIndex = -1;
   state.capabilities = { admin: false, auditor: false };
@@ -1006,7 +1062,13 @@ function renderAuthVisibility() {
   const authenticated = Boolean(state.accessToken && state.user);
   els.authView.hidden = authenticated;
   els.appView.hidden = !authenticated;
-  if (!authenticated) els.appView.classList.remove('chat-open');
+  if (!authenticated) {
+    els.appView.classList.remove('chat-open');
+    els.chatPane.classList.add('no-chat');
+    els.welcomeScreen.hidden = false;
+    els.detailsPane.hidden = true;
+    setSideView('chats');
+  }
 }
 
 function renderProfile() {
@@ -1014,15 +1076,21 @@ function renderProfile() {
   els.currentUsername.textContent = state.user.username || state.user.id;
   els.currentDevice.textContent = `${state.deviceName || 'Устройство'} · ${String(state.deviceId).slice(0, 8)}`;
   els.userAvatar.textContent = (state.user.username || 'A').slice(0, 1).toUpperCase();
+  els.userAvatar.style.background = avatarColor(state.user.username || state.user.id);
 }
 
 function setSideView(view) {
   state.sideView = view;
-  document.querySelectorAll('.side-tab').forEach(button => button.classList.toggle('active', button.dataset.side === view));
+  document.querySelectorAll('.side-tab').forEach(button => {
+    const active = button.dataset.side === view;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
   for (const panel of ['chats', 'users', 'devices', 'settings', 'admin']) {
     els[`${panel}Panel`].hidden = panel !== view;
   }
   if (view === 'devices') void loadDevices(false);
+  if (view === 'settings') void refreshBackupList(false);
   if (view === 'admin') void loadAdminUsers(false);
 }
 
@@ -1059,12 +1127,14 @@ function renderUsers() {
   }
   for (const user of state.users) {
     const online = state.online.size ? state.online.has(user.id) : Boolean(user.online);
-    const card = node('button', 'item-card');
+    const card = node('button', 'item-card with-avatar');
     card.type = 'button';
-    const title = node('div', 'item-title');
-    title.append(node('span', `presence${online ? ' online' : ''}`, user.username));
-    const subtitle = node('div', 'item-subtitle', `${online ? 'online' : 'offline'} · ${String(user.id).slice(0, 8)}`);
-    card.append(title, subtitle);
+    const content = node('span', 'item-card-content');
+    const title = node('span', 'item-title');
+    title.append(node('span', '', user.username));
+    const subtitle = node('span', 'item-subtitle', `${online ? 'online' : 'offline'} · ${String(user.id).slice(0, 8)}`);
+    content.append(title, subtitle);
+    card.append(makeItemAvatar(user.username, online), content);
     card.addEventListener('click', () => void openDirectChat(user));
     els.userList.append(card);
   }
@@ -1122,21 +1192,33 @@ async function loadChats() {
 
 function renderChats() {
   els.chatList.replaceChildren();
+  const query = (els.chatSearch?.value || '').trim().toLowerCase();
+  const visibleChats = query
+    ? state.chats.filter(chat => chatDisplayName(chat).toLowerCase().includes(query))
+    : state.chats;
   if (!state.chats.length) {
     els.chatList.append(node('div', 'empty-state', 'Чатов пока нет. Выберите пользователя во вкладке «Люди».'));
     return;
   }
-  for (const chat of state.chats) {
-    const card = node('button', `item-card${chat.id === state.activeChatId ? ' active' : ''}`);
+  if (!visibleChats.length) {
+    els.chatList.append(node('div', 'empty-state', 'Чаты не найдены'));
+    return;
+  }
+  for (const chat of visibleChats) {
+    const name = chatDisplayName(chat);
+    const card = node('button', `item-card with-avatar${chat.id === state.activeChatId ? ' active' : ''}`);
     card.type = 'button';
-    const title = node('div', 'item-title');
-    title.append(node('span', '', chatDisplayName(chat)));
+    const content = node('span', 'item-card-content');
+    const title = node('span', 'item-title');
+    title.append(node('span', '', name));
     if (chat.unread_count > 0) {
       const badge = node('span', 'badge', String(chat.unread_count));
       title.append(badge);
     }
-    const subtitle = node('div', 'item-subtitle', `${chat.type === 'group' ? 'Группа' : 'Личный чат'}${chat.notifications_muted ? ' · без звука' : ''}`);
-    card.append(title, subtitle);
+    const subtitle = node('span', 'item-subtitle', `${chat.type === 'group' ? 'Группа' : 'Личный чат'}${chat.notifications_muted ? ' · без звука' : ''}`);
+    content.append(title, subtitle);
+    const online = chat.type === 'direct' && chat.peer_id ? state.online.has(chat.peer_id) : null;
+    card.append(makeItemAvatar(name, online), content);
     card.addEventListener('click', () => void selectChat(chat.id));
     els.chatList.append(card);
   }
@@ -1146,7 +1228,8 @@ function chatDisplayName(chat) {
   if (!chat) return 'Выберите чат';
   if (chat.type === 'group') return chat.title || 'Группа';
   const peer = state.users.find(user => user.id === chat.peer_id);
-  return peer?.username || chat.title || `Личный чат ${String(chat.id).slice(0, 8)}`;
+  const memberName = chat.members?.find(member => member.user_id === chat.peer_id)?.username;
+  return peer?.username || memberName || knownUsernameById(chat.peer_id) || chat.title || `Личный чат ${String(chat.id).slice(0, 8)}`;
 }
 
 function activeChat() {
@@ -1245,7 +1328,9 @@ async function findDirectPeerInUsers(chat, users) {
 }
 
 async function selectChat(chatId) {
+  const previousChatId = state.activeChatId;
   state.activeChatId = chatId;
+  if (previousChatId !== chatId) els.detailsPane.hidden = true;
   els.appView.classList.add('chat-open');
   renderChats();
   renderChatHeader();
@@ -1270,10 +1355,24 @@ async function selectChat(chatId) {
 
 function closeChatView() {
   state.activeChatId = null;
+  els.detailsPane.hidden = true;
   els.appView.classList.remove('chat-open');
   renderChats();
   renderChatHeader();
   renderMessages();
+}
+
+function toggleMessageSearch() {
+  if (!activeChat()) return;
+  els.messageSearchBar.hidden = !els.messageSearchBar.hidden;
+  if (!els.messageSearchBar.hidden) {
+    els.messageSearch.focus();
+    return;
+  }
+  if (els.messageSearch.value) {
+    els.messageSearch.value = '';
+    void searchLocalMessages();
+  }
 }
 
 async function loadGroupDetail(chatId) {
@@ -1360,28 +1459,51 @@ function mergeMessages(chatId, messages) {
 
 function renderChatHeader() {
   const chat = activeChat();
+  els.chatPane.classList.toggle('no-chat', !chat);
+  els.welcomeScreen.hidden = Boolean(chat);
   if (!chat) {
     els.chatTitle.textContent = 'Выберите чат';
     els.chatMeta.textContent = '';
     els.chatFingerprint.textContent = '';
+    els.chatAvatar.textContent = '';
+    els.chatAvatar.style.background = '';
+    els.chatFingerprint.disabled = true;
+    els.searchMessagesButton.disabled = true;
     els.muteChatButton.disabled = true;
     els.groupInfoButton.disabled = true;
+    els.messageSearchBar.hidden = true;
     return;
   }
-  els.chatTitle.textContent = chatDisplayName(chat);
+  const name = chatDisplayName(chat);
+  els.chatAvatar.textContent = name.trim().slice(0, 1).toUpperCase() || 'A';
+  els.chatAvatar.style.background = avatarColor(name);
+  els.chatFingerprint.disabled = chat.type !== 'direct';
+  els.searchMessagesButton.disabled = false;
+  els.chatTitle.textContent = name;
   const members = chat.type === 'group' ? ` · участников: ${(chat.members || []).length || '—'}` : '';
   const peerId = state.activePeerId || chat.peer_id;
   const presence = chat.type === 'direct' && peerId ? ` · ${state.online.has(peerId) ? 'online' : 'offline'}` : '';
   els.chatMeta.textContent = `${chat.type === 'group' ? 'Групповой чат' : 'Личный чат'}${members}${presence} · id ${String(chat.id).slice(0, 12)}`;
   els.muteChatButton.disabled = false;
-  els.muteChatButton.textContent = chat.notifications_muted ? 'Включить звук' : 'Без звука';
+  const muteLabel = chat.notifications_muted ? 'Включить звук' : 'Без звука';
+  els.muteChatButton.querySelector('.action-label').textContent = muteLabel;
+  els.muteChatButton.setAttribute('aria-label', muteLabel);
+  els.muteChatButton.title = muteLabel;
+  els.muteChatButton.classList.toggle('muted-state', chat.notifications_muted);
   els.groupInfoButton.disabled = chat.type !== 'group';
   renderFingerprint(chat);
   renderKeyWarning();
 }
 
+function compactFingerprint(formatted) {
+  const text = String(formatted || '');
+  if (text.length <= 39) return text;
+  return `${text.slice(0, 24)}…${text.slice(-9)}`;
+}
+
 async function renderFingerprint(chat) {
   els.chatFingerprint.textContent = '';
+  els.chatFingerprint.title = '';
   if (chat.type !== 'direct') return;
   const peerId = state.activePeerId || chat.peer_id;
   if (!peerId) return;
@@ -1398,11 +1520,43 @@ async function renderFingerprint(chat) {
     if (warnings.length) state.keyWarnings[chat.id] = warnings;
     else delete state.keyWarnings[chat.id];
     renderKeyWarning();
+    const formatted = keys.map(key => formatFingerprint(key.fingerprint));
+    els.chatFingerprint.title = formatted.join('\n');
     els.chatFingerprint.textContent = keys.length
-      ? `Отпечатки: ${keys.map(key => formatFingerprint(key.fingerprint)).join(' · ')}`
+      ? `Отпечаток: ${compactFingerprint(formatted[0])}${keys.length > 1 ? ` · ещё ${keys.length - 1}` : ''}`
       : 'У собеседника пока нет активных ключей';
   } catch {
     els.chatFingerprint.textContent = 'Не удалось загрузить отпечаток ключа';
+  }
+}
+
+async function openEncryptionDetails() {
+  const chat = activeChat();
+  const peerId = chat?.type === 'direct' ? state.activePeerId || chat.peer_id : null;
+  if (!peerId) return;
+  try {
+    const keys = await fetchUserKeys(peerId, true);
+    els.detailsPane.replaceChildren();
+    const header = node('div', 'details-header');
+    header.append(node('h2', '', 'Ключи шифрования'));
+    header.append(makeButton('Закрыть', () => { els.detailsPane.hidden = true; }));
+    els.detailsPane.append(header);
+    els.detailsPane.append(node('p', 'muted', `Сверьте отпечатки устройств пользователя ${chatDisplayName(chat)} по независимому каналу. Полный отпечаток можно сравнить посимвольно ниже.`));
+    if (!keys.length) {
+      els.detailsPane.append(node('div', 'empty-state', 'У собеседника пока нет активных ключей'));
+    }
+    for (const device of keys) {
+      const row = node('div', 'device-row');
+      row.append(
+        node('strong', '', device.name || `Устройство ${String(device.device_id).slice(0, 8)}`),
+        node('div', 'muted', `ID: ${device.device_id}${device.revoked_at ? ' · отозвано' : ' · активно'}`),
+        node('div', 'fingerprint', formatFingerprint(device.fingerprint))
+      );
+      els.detailsPane.append(row);
+    }
+    els.detailsPane.hidden = false;
+  } catch (error) {
+    showError(error);
   }
 }
 
@@ -1427,6 +1581,23 @@ function renderMessages(scrollToEnd = false) {
   updateComposer();
 }
 
+function formatMessageTime(value) {
+  const date = new Date(value || Date.now());
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === now.toDateString()) return time;
+  return `${date.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${time}`;
+}
+
+function deliveryStatusIcon(status) {
+  if (status === 'read') return '✓✓';
+  if (status === 'delivered') return '✓✓';
+  if (status === 'failed') return '!';
+  if (status === 'pending') return '…';
+  return '✓';
+}
+
 function renderMessage(message) {
   const chat = activeChat();
   const own = message.sender_id === state.user?.id || message.localOwn;
@@ -1436,14 +1607,9 @@ function renderMessage(message) {
   if (message.failed) classes.push('failed');
   const item = node('article', classes.join(' '));
   item.dataset.messageId = message.id || message.client_msg_id;
-  const meta = node('div', 'message-meta');
-  const timeMeta = `${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`;
   if (chat?.type === 'group' && !own) {
-    meta.append(node('span', 'message-author', usernameById(message.sender_id)), document.createTextNode(` · ${timeMeta}`));
-  } else {
-    meta.textContent = timeMeta;
+    item.append(node('div', 'message-author', usernameById(message.sender_id)));
   }
-  item.append(meta);
   const text = state.plaintext[message.id] || message.localPlaintext ||
     (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
   const body = node('div', 'message-text', text);
@@ -1451,12 +1617,19 @@ function renderMessage(message) {
   if (message.type === 'file' && state.fileMeta[message.id]) {
     item.append(makeButton('Скачать файл', () => void downloadFile(message), 'file-download'));
   }
+  const meta = node('div', 'message-meta');
+  const timeNode = node('span', 'message-time', formatMessageTime(message.created_at));
+  timeNode.title = `${formatTime(message.created_at)}${message.seq ? ` · seq ${message.seq}` : ''}`;
+  meta.append(timeNode);
   if (own) {
     const status = message.pending ? 'pending' : message.failed ? 'failed' : (message.status || 'sent');
-    item.append(node('div', 'message-status', status));
-    if (message.failed) {
-      item.append(makeButton('Повторить отправку', () => void retryFailedPending(message.client_msg_id || message.id), 'retry-message'));
-    }
+    const statusNode = node('span', `message-status status-${status}`, deliveryStatusIcon(status));
+    statusNode.title = status;
+    meta.append(statusNode);
+  }
+  item.append(meta);
+  if (own && message.failed) {
+    item.append(makeButton('Повторить отправку', () => void retryFailedPending(message.client_msg_id || message.id), 'retry-message'));
   }
   return item;
 }
@@ -1957,6 +2130,7 @@ function handleEncryptionOrSendError(error, chat) {
 
 function updateComposer() {
   const length = [...els.messageInput.value].length;
+  els.sendButton.disabled = !activeChat() || !els.messageInput.value.trim();
   els.messageInput.style.height = 'auto';
   els.messageInput.style.height = `${Math.min(Math.max(els.messageInput.scrollHeight, 38), 132)}px`;
   els.charCounter.textContent = `${length}/${MAX_MESSAGE_CHARS}`;
@@ -2121,6 +2295,12 @@ function scheduleWsReconnect() {
   state.wsReconnectTimer = setTimeout(connectWs, delay);
 }
 
+function setConnectionStatus(status) {
+  if (!els.connectionStatus) return;
+  els.connectionStatus.classList.remove('status-connected', 'status-connecting', 'status-reconnecting', 'status-disconnected');
+  els.connectionStatus.classList.add(`status-${status}`);
+}
+
 function connectWs() {
   if (!state.accessToken || (state.ws && [WebSocket.CONNECTING, WebSocket.OPEN].includes(state.ws.readyState))) return;
   state.wsConnectionId += 1;
@@ -2128,13 +2308,15 @@ function connectWs() {
   clearTimeout(state.wsConnectTimeout);
   state.wsManualClose = false;
   state.wsAuthenticated = false;
-  els.wsStatus.textContent = 'WS: подключение';
+  els.wsStatus.textContent = 'Подключение…';
+  setConnectionStatus('connecting');
   let ws;
   try {
     ws = new WebSocket(websocketUrl());
   } catch (error) {
     console.error(error);
     els.connectionBanner.hidden = false;
+    setConnectionStatus('disconnected');
     scheduleWsReconnect();
     return;
   }
@@ -2145,8 +2327,9 @@ function connectWs() {
     state.wsAuthenticated = false;
     clearInterval(state.wsPingTimer);
     try { ws.close(); } catch { /* сокет уже закрывается */ }
-    els.wsStatus.textContent = 'WS: timeout подключения';
+    els.wsStatus.textContent = 'Переподключение…';
     els.connectionBanner.hidden = false;
+    setConnectionStatus('reconnecting');
     scheduleWsReconnect();
   }, 10000);
   ws.addEventListener('open', () => {
@@ -2172,7 +2355,8 @@ function connectWs() {
     state.wsAuthenticated = false;
     clearTimeout(state.wsConnectTimeout);
     clearInterval(state.wsPingTimer);
-    els.wsStatus.textContent = `WS: отключён${event.code ? ` (${event.code})` : ''}`;
+    els.wsStatus.textContent = state.wsManualClose ? 'Отключено' : 'Переподключение…';
+    setConnectionStatus(state.wsManualClose ? 'disconnected' : 'reconnecting');
     if (!state.wsManualClose && state.accessToken) {
       els.connectionBanner.hidden = false;
       if (event.code === 4429) setNotice('Превышен лимит отправки сообщений. Подождите около минуты.', true);
@@ -2191,7 +2375,10 @@ function connectWs() {
     }
   });
   ws.addEventListener('error', () => {
-    if (state.ws === ws) els.wsStatus.textContent = 'WS: ошибка';
+    if (state.ws === ws) {
+      els.wsStatus.textContent = 'Ошибка соединения';
+      setConnectionStatus('disconnected');
+    }
   });
 }
 
@@ -2203,6 +2390,11 @@ function disconnectWs(manual = false) {
   if (state.ws) state.ws.close();
   state.ws = null;
   state.wsAuthenticated = false;
+  if (manual) {
+    els.wsStatus.textContent = 'Отключено';
+    els.connectionBanner.hidden = true;
+    setConnectionStatus('disconnected');
+  }
 }
 
 function sendWs(type, payload = {}) {
@@ -2235,7 +2427,8 @@ function handleWsEnvelope(envelope) {
       state.wsBackoff = 1000;
       clearTimeout(state.wsConnectTimeout);
       els.connectionBanner.hidden = true;
-      els.wsStatus.textContent = 'WS: подключён';
+      els.wsStatus.textContent = 'Подключено';
+      setConnectionStatus('connected');
       if (Array.isArray(payload.online_list)) state.online = new Set(payload.online_list);
       else if (Array.isArray(payload.online_list?.user_ids)) state.online = new Set(payload.online_list.user_ids);
       renderUsers();
@@ -2579,7 +2772,7 @@ function openGroupDialog() {
     label.append(checkbox, document.createTextNode(user.username));
     els.groupMembers.append(label);
   }
-  els.groupDialog.showModal();
+  if (!els.groupDialog.open) els.groupDialog.showModal();
 }
 
 async function createGroup(event) {
@@ -2632,8 +2825,12 @@ async function openGroupDetails() {
         option.textContent = user.username;
         select.append(option);
       }
-      const addButton = makeButton('Добавить участника', () => void addGroupMember(chat.id, select.value));
-      els.detailsPane.append(node('h3', '', 'Добавить'), select, addButton);
+      if (select.options.length) {
+        const addButton = makeButton('Добавить участника', () => void addGroupMember(chat.id, select.value));
+        els.detailsPane.append(node('h3', '', 'Добавить'), select, addButton);
+      } else {
+        els.detailsPane.append(node('p', 'muted', 'Все пользователи из загруженного списка уже участвуют в группе.'));
+      }
     }
     els.detailsPane.hidden = false;
   } catch (error) {
@@ -2917,74 +3114,100 @@ async function createBackup() {
       body: { encrypted_blob: blob }
     });
     els.backupPassword.value = '';
+    void refreshBackupList(false);
     els.backupStatus.textContent = 'Backup сохранён на сервере в формате amini-key-backup-1';
   } catch (error) { showError(error); }
 }
 
-async function openBackupDialog() {
-  if (state.backupRestoreInProgress) {
-    els.backupStatus.textContent = 'Восстановление backup уже выполняется';
-    return;
-  }
-  const password = els.backupPassword.value;
-  if (!password) {
-    els.backupStatus.textContent = 'Введите пароль backup';
-    return;
-  }
+async function refreshBackupList(showErrors = true) {
+  if (!state.accessToken || state.backupListLoading) return;
+  state.backupListLoading = true;
+  els.refreshBackupsButton.disabled = true;
+  els.backupListStatus.textContent = 'Загрузка списка backup…';
+  const token = state.accessToken;
   try {
-    els.backupStatus.textContent = 'Загрузка списка backup…';
     const [data, devicesData] = await Promise.all([
       api('/me/key-backups'),
       api('/devices').catch(() => null)
     ]);
+    if (!state.accessToken || state.accessToken !== token) return;
     const backups = itemsOf(data, 'items', 'backups');
-    if (!backups.length) throw new Error('Backups не найдены');
-    const devices = new Map();
-    for (const device of itemsOf(devicesData, 'items', 'devices')) {
-      const id = device.device_id || device.id;
-      if (id) devices.set(String(id).toLowerCase(), device);
-    }
+    renderBackupChoices(backups, devicesData);
+    state.backupListLoaded = true;
+    els.backupListStatus.textContent = backups.length
+      ? `Найдено копий: ${backups.length}. Можно выбрать несколько; при разных паролях восстановите их по отдельности.`
+      : 'Backups не найдены';
+  } catch (error) {
+    if (!state.accessToken || state.accessToken !== token) return;
+    state.backupListLoaded = false;
     state.backupChoices.clear();
     els.backupList.replaceChildren();
-    els.backupDialogError.textContent = '';
-    for (const backup of backups) {
-      const sourceDeviceId = canonicalUuid(backup.device_id || backup.deviceId, 'device_id');
-      state.backupChoices.set(sourceDeviceId, backup);
-      const device = devices.get(sourceDeviceId);
-      const label = node('label', 'backup-option');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.name = 'backupDevices';
-      checkbox.value = sourceDeviceId;
-      checkbox.checked = backups.length === 1;
-      const body = node('div', 'backup-option-body');
-      const title = `${device?.name || 'Устройство'}${sourceDeviceId === state.deviceId ? ' · текущее' : ''}`;
-      const status = device ? (device.revoked_at ? 'отозвано' : 'активно') : 'нет в списке устройств';
-      body.append(
-        node('strong', '', title),
-        node('div', 'muted', `ID: ${sourceDeviceId} · ${status}`),
-        node('div', 'muted', `Создан: ${formatTime(backup.created_at)} · обновлён: ${formatTime(backup.updated_at)}`)
-      );
-      label.append(checkbox, body);
-      els.backupList.append(label);
+    if (showErrors) showError(error, els.backupListStatus);
+    else els.backupListStatus.textContent = 'Не удалось загрузить список backup';
+  } finally {
+    if (state.accessToken === token) {
+      state.backupListLoading = false;
+      els.refreshBackupsButton.disabled = false;
     }
-    els.backupStatus.textContent = '';
-    els.backupDialog.showModal();
-  } catch (error) {
-    showError(error, els.backupStatus);
   }
 }
 
-async function submitBackupRestore(event) {
-  event.preventDefault();
+function renderBackupChoices(backups, devicesData) {
+  const selectedBefore = new Set(
+    [...els.backupList.querySelectorAll('input[name="backupDevices"]:checked')].map(input => input.value)
+  );
+  const devices = new Map();
+  for (const device of itemsOf(devicesData, 'items', 'devices')) {
+    const id = device.device_id || device.id;
+    if (id) devices.set(String(id).toLowerCase(), device);
+  }
+  state.backupChoices.clear();
+  els.backupList.replaceChildren();
+  for (const backup of backups) {
+    const sourceDeviceId = canonicalUuid(backup.device_id || backup.deviceId, 'device_id');
+    state.backupChoices.set(sourceDeviceId, backup);
+    const device = devices.get(sourceDeviceId);
+    const label = node('label', 'backup-option');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'backupDevices';
+    checkbox.value = sourceDeviceId;
+    checkbox.checked = selectedBefore.has(sourceDeviceId) || (!selectedBefore.size && backups.length === 1);
+    const body = node('span', 'backup-option-body');
+    const title = `${device?.name || 'Устройство'}${sourceDeviceId === state.deviceId ? ' · текущее' : ''}`;
+    const status = device ? (device.revoked_at ? 'отозвано' : 'активно') : 'нет в списке устройств';
+    body.append(
+      node('strong', '', title),
+      node('span', 'muted', `ID: ${sourceDeviceId} · ${status}`),
+      node('span', 'muted', `Создан: ${formatTime(backup.created_at)} · обновлён: ${formatTime(backup.updated_at)}`)
+    );
+    label.append(checkbox, body);
+    els.backupList.append(label);
+  }
+}
+
+async function startSelectedBackupRestore() {
+  if (state.backupRestoreInProgress) {
+    els.backupStatus.textContent = 'Восстановление backup уже выполняется';
+    return;
+  }
+  if (!els.backupPassword.value) {
+    els.backupStatus.textContent = 'Введите пароль backup';
+    return;
+  }
+  if (!state.backupListLoaded) {
+    els.backupStatus.textContent = state.backupListLoading
+      ? 'Список backup загружается…'
+      : 'Список backup не загружен';
+    if (!state.backupListLoading) void refreshBackupList(true);
+    return;
+  }
   const selectedIds = [...els.backupList.querySelectorAll('input[name="backupDevices"]:checked')].map(input => input.value);
   const backups = selectedIds.map(id => state.backupChoices.get(id)).filter(Boolean);
   if (!backups.length) {
-    els.backupDialogError.textContent = 'Выберите хотя бы одну резервную копию';
+    els.backupStatus.textContent = 'Выберите хотя бы одну резервную копию';
     return;
   }
-  els.backupDialogError.textContent = '';
-  els.backupDialog.close();
   await restoreBackup(backups);
 }
 
@@ -3144,6 +3367,7 @@ async function deleteBackup() {
   if (!confirm('Удалить encrypted key backup текущего устройства?')) return;
   try {
     await api(`/devices/${encodeURIComponent(state.deviceId)}/key-backup`, { method: 'DELETE' });
+    void refreshBackupList(false);
     els.backupStatus.textContent = 'Backup удалён';
   } catch (error) { showError(error); }
 }

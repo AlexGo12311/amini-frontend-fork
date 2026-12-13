@@ -3,181 +3,289 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>Amini — защищённый мессенджер</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div id="connectionBanner" class="connection-banner" hidden>Нет соединения. Выполняется переподключение…</div>
+  <div id="connectionBanner" class="connection-banner" hidden>Нет соединения. Переподключение…</div>
   <p id="notice" class="notice" role="status"></p>
 
-  <section id="authView" class="auth-layout">
-    <div class="auth-intro">
-      <h1>Amini</h1>
-      <p>Корпоративный защищённый обмен сообщениями с шифрованием в браузере.</p>
-      <form id="apiForm" class="api-form">
-        <label>API endpoint (same-origin proxy)
-          <input id="apiUrl" type="url" required spellcheck="false">
-        </label>
-        <button type="submit">Применить</button>
-      </form>
-      <p class="api-help muted">Для локального запуска используйте точный адрес этой страницы (например, <code>http://127.0.0.1:5173</code>, если интерфейс открыт по нему). Не указывайте <code>https://api.cdnfolder.ru</code> напрямую: браузер не отправит cross-site refresh-cookie с <code>SameSite=Strict</code>.</p>
-      <p id="apiWarning" class="field-error api-warning" hidden></p>
-      <div class="status-row">
-        <span id="httpStatus">HTTP: не проверен</span>
-        <span id="wsStatus">WS: отключён</span>
+  <section id="authView" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="auth-logo">A</div>
+        <h1>Amini</h1>
+        <p>Защищённый корпоративный мессенджер с end-to-end шифрованием в браузере.</p>
       </div>
-    </div>
 
-    <div class="auth-cards">
-      <form id="loginForm" class="card auth-card" autocomplete="on">
-        <h2>Вход</h2>
-        <label>Имя пользователя
+      <div class="auth-tabs" role="tablist" aria-label="Авторизация">
+        <button type="button" class="auth-tab active" data-auth-tab="login" role="tab" aria-selected="true">Вход</button>
+        <button type="button" class="auth-tab" data-auth-tab="register" role="tab" aria-selected="false">Регистрация</button>
+      </div>
+
+      <form id="loginForm" class="auth-form" autocomplete="on">
+        <label>
+          <span>Имя пользователя</span>
           <input id="loginUsername" autocomplete="username" required>
         </label>
-        <label>Пароль
+        <label>
+          <span>Пароль</span>
           <input id="loginPassword" type="password" autocomplete="current-password" required>
         </label>
-        <label class="check-row">
+        <label class="check-row auth-device-row">
           <input id="loginNewDevice" type="checkbox">
           <span>Войти как новое устройство</span>
         </label>
         <p id="loginError" class="field-error"></p>
-        <button class="primary" type="submit">Войти</button>
+        <button class="primary auth-submit" type="submit">Войти</button>
       </form>
 
-      <form id="registerForm" class="card auth-card" autocomplete="on">
-        <h2>Регистрация</h2>
-        <label>Имя пользователя
+      <form id="registerForm" class="auth-form" autocomplete="on" hidden>
+        <label>
+          <span>Имя пользователя</span>
           <input id="registerUsername" autocomplete="username" minlength="3" maxlength="50" required>
         </label>
-        <label>Пароль
+        <label>
+          <span>Пароль</span>
           <input id="registerPassword" type="password" autocomplete="new-password" minlength="10" maxlength="64" required>
         </label>
         <div class="password-rules">
           Пароль: 10–64 символа, латиница, цифры и спецсимволы; минимум одна строчная, одна прописная буква, цифра и спецсимвол; без пробелов и кириллицы.
         </div>
-        <label class="check-row">
+        <div class="check-row">
           <input id="registerConsent" type="checkbox" required>
-          <span>Согласен на обработку персональных данных согласно <button id="policyLink" type="button" class="link-button">Политике</button></span>
-        </label>
+          <label for="registerConsent">Согласен на обработку персональных данных согласно</label>
+          <button id="policyLink" type="button" class="link-button">Политике</button>
+        </div>
         <p id="registerError" class="field-error"></p>
-        <button class="primary" type="submit">Зарегистрироваться</button>
+        <button class="primary auth-submit" type="submit">Зарегистрироваться</button>
       </form>
+
+      <div class="auth-security-note">Сообщения шифруются на устройстве до отправки на сервер.</div>
     </div>
   </section>
 
   <section id="appView" class="app-shell" hidden>
     <aside class="sidebar" aria-label="Навигация">
+      <div id="connectionStatus" class="status-bar status-connecting">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="wsStatus" class="status-text">Подключение…</span>
+        <span id="httpStatus" class="status-http">HTTP: не проверен</span>
+      </div>
+
       <div class="profile-card">
         <div id="userAvatar" class="avatar">A</div>
         <div class="profile-text">
           <strong id="currentUsername">—</strong>
           <span id="currentDevice">устройство не выбрано</span>
         </div>
-        <button id="logoutButton" type="button" title="Выйти">Выйти</button>
+        <div class="profile-actions">
+          <button id="newChatButton" class="new-chat-button" type="button" title="Новый чат" aria-label="Новый чат">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 5v14M5 12h14"/>
+            </svg>
+          </button>
+          <button id="logoutButton" class="logout-button" type="button" title="Выйти" aria-label="Выйти">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 2.5v9"/>
+              <path d="M18.4 6.6a8 8 0 1 1-12.8 0"/>
+            </svg>
+          </button>
+        </div>
       </div>
 
-      <nav class="side-nav" aria-label="Разделы">
-        <button type="button" class="side-tab active" data-side="chats">Чаты</button>
-        <button type="button" class="side-tab" data-side="users">Люди</button>
-        <button type="button" class="side-tab" data-side="devices">Устройства</button>
-        <button type="button" class="side-tab" data-side="settings">Настройки</button>
-        <button type="button" class="side-tab" data-side="admin" id="adminTab" hidden>Админ</button>
-      </nav>
+      <div class="sidebar-content">
+        <section id="chatsPanel" role="tabpanel" class="side-panel chats-panel">
+          <div class="panel-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.8-3.8"/>
+            </svg>
+            <input id="chatSearch" type="search" placeholder="Поиск чатов" autocomplete="off">
+          </div>
+          <div id="chatList" class="item-list conversation-list"></div>
+        </section>
 
-      <section id="chatsPanel" class="side-panel">
-        <button id="newGroupButton" type="button" class="wide-button">Новая группа</button>
-        <div id="chatList" class="item-list"></div>
-      </section>
+        <section id="usersPanel" role="tabpanel" class="side-panel users-panel" hidden>
+          <div class="panel-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m20 20-3.8-3.8"/>
+            </svg>
+            <input id="userSearch" type="search" placeholder="Поиск по username" autocomplete="off">
+          </div>
+          <div id="userList" class="item-list conversation-list"></div>
+          <div class="panel-footer">
+            <button id="createGroupSideButton" type="button" class="wide-button">Создать группу</button>
+            <button id="moreUsersButton" type="button" class="wide-button" hidden>Загрузить ещё</button>
+          </div>
+        </section>
 
-      <section id="usersPanel" class="side-panel" hidden>
-        <input id="userSearch" type="search" placeholder="Поиск по username" autocomplete="off">
-        <div id="userList" class="item-list"></div>
-        <button id="moreUsersButton" type="button" class="wide-button" hidden>Загрузить ещё</button>
-      </section>
+        <section id="devicesPanel" role="tabpanel" class="side-panel padded-panel" hidden>
+          <button id="refreshDevicesButton" type="button" class="wide-button">Обновить устройства</button>
+          <div id="devicesList" class="item-list"></div>
+        </section>
 
-      <section id="devicesPanel" class="side-panel" hidden>
-        <button id="refreshDevicesButton" type="button" class="wide-button">Обновить устройства</button>
-        <div id="devicesList" class="item-list"></div>
-      </section>
+        <section id="settingsPanel" role="tabpanel" class="side-panel padded-panel settings-panel" hidden>
+          <details open>
+            <summary>Ключи устройства</summary>
+            <label class="check-row">
+              <input id="deleteKeysOnLogout" type="checkbox">
+              <span>Удалять ключи при выходе</span>
+            </label>
+            <label>Пароль резервной копии
+              <input id="backupPassword" type="password" autocomplete="off">
+            </label>
+            <div class="backup-list-header">
+              <span class="muted">Копии для восстановления</span>
+              <button id="refreshBackupsButton" type="button" class="link-button">Обновить список</button>
+            </div>
+            <p id="backupListStatus" class="muted">Список backup не загружен</p>
+            <div id="backupList" class="backup-list inline-backup-list"></div>
+            <div class="button-row">
+              <button id="createBackupButton" type="button">Создать backup</button>
+              <button id="restoreBackupButton" type="button">Восстановить выбранное</button>
+              <button id="deleteBackupButton" type="button">Удалить</button>
+            </div>
+            <p id="backupStatus" class="muted"></p>
+          </details>
 
-      <section id="settingsPanel" class="side-panel settings-panel" hidden>
-        <details open>
-          <summary>Уведомления</summary>
-          <button id="notificationsButton" type="button" class="wide-button">Включить уведомления</button>
-          <p id="pushStatus" class="muted"></p>
-        </details>
+          <details open>
+            <summary>Уведомления</summary>
+            <button id="notificationsButton" type="button" class="wide-button">Включить уведомления</button>
+            <p id="pushStatus" class="muted"></p>
+          </details>
 
-        <details>
-          <summary>Ключи устройства</summary>
-          <label class="check-row">
-            <input id="deleteKeysOnLogout" type="checkbox">
-            <span>Удалять ключи при выходе</span>
+          <details>
+            <summary>Внешний вид</summary>
+            <div class="theme-mode-toggle" role="group" aria-label="Тема интерфейса">
+              <button id="themeLightButton" type="button" class="mode-btn" aria-pressed="true">Светлая</button>
+              <button id="themeDarkButton" type="button" class="mode-btn" aria-pressed="false">Тёмная</button>
+            </div>
+          </details>
+
+          <details>
+            <summary>Смена пароля</summary>
+            <label>Текущий пароль
+              <input id="currentPassword" type="password" autocomplete="current-password">
+            </label>
+            <label>Новый пароль
+              <input id="newPassword" type="password" autocomplete="new-password">
+            </label>
+            <button id="changePasswordButton" type="button">Сменить пароль</button>
+            <p id="passwordStatus" class="muted"></p>
+          </details>
+
+          <details>
+            <summary>Персональные данные</summary>
+            <button id="exportDataButton" type="button" class="wide-button">Экспортировать данные</button>
+            <button id="deleteAccountButton" type="button" class="danger wide-button">Удалить аккаунт</button>
+            <p id="privacyStatus" class="muted"></p>
+          </details>
+
+        </section>
+
+        <section id="adminPanel" role="tabpanel" class="side-panel padded-panel settings-panel" hidden>
+          <button id="refreshAdminButton" type="button" class="wide-button">Обновить пользователей</button>
+          <div id="adminUsers" class="item-list compact-list"></div>
+          <h3>Аудит</h3>
+          <label>Тип события
+            <input id="auditEventType" placeholder="auth.login">
           </label>
-          <label>Пароль резервной копии
-            <input id="backupPassword" type="password" autocomplete="off">
+          <label>Request ID
+            <input id="auditRequestId" spellcheck="false">
           </label>
           <div class="button-row">
-            <button id="createBackupButton" type="button">Создать backup</button>
-            <button id="restoreBackupButton" type="button">Выбрать backup и восстановить</button>
-            <button id="deleteBackupButton" type="button">Удалить</button>
+            <button id="loadAuditButton" type="button">Загрузить</button>
+            <button id="verifyAuditButton" type="button">Проверить chain</button>
+            <button id="loadMetricsButton" type="button">Метрики</button>
           </div>
-          <p id="backupStatus" class="muted"></p>
-        </details>
+          <pre id="auditOutput" class="output-box"></pre>
+          <div id="auditList" class="item-list compact-list"></div>
+        </section>
+      </div>
 
-        <details>
-          <summary>Смена пароля</summary>
-          <label>Текущий пароль
-            <input id="currentPassword" type="password" autocomplete="current-password">
-          </label>
-          <label>Новый пароль
-            <input id="newPassword" type="password" autocomplete="new-password">
-          </label>
-          <button id="changePasswordButton" type="button">Сменить пароль</button>
-          <p id="passwordStatus" class="muted"></p>
-        </details>
-
-        <details>
-          <summary>Персональные данные</summary>
-          <button id="exportDataButton" type="button" class="wide-button">Экспортировать данные</button>
-          <button id="deleteAccountButton" type="button" class="danger wide-button">Удалить аккаунт</button>
-          <p id="privacyStatus" class="muted"></p>
-        </details>
-      </section>
-
-      <section id="adminPanel" class="side-panel settings-panel" hidden>
-        <button id="refreshAdminButton" type="button" class="wide-button">Обновить пользователей</button>
-        <div id="adminUsers" class="item-list compact-list"></div>
-        <h3>Аудит</h3>
-        <label>Тип события
-          <input id="auditEventType" placeholder="auth.login">
-        </label>
-        <label>Request ID
-          <input id="auditRequestId" spellcheck="false">
-        </label>
-        <div class="button-row">
-          <button id="loadAuditButton" type="button">Загрузить</button>
-          <button id="verifyAuditButton" type="button">Проверить chain</button>
-          <button id="loadMetricsButton" type="button">Метрики</button>
-        </div>
-        <pre id="auditOutput" class="output-box"></pre>
-        <div id="auditList" class="item-list compact-list"></div>
-      </section>
+      <nav class="side-nav" role="tablist" aria-label="Разделы">
+        <button type="button" class="side-tab active" role="tab" data-side="chats" aria-controls="chatsPanel" aria-selected="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 5.5h16v10H8.5L4 20z"/></svg>
+          <span>Чаты</span>
+        </button>
+        <button type="button" class="side-tab" role="tab" data-side="users" aria-controls="usersPanel" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3.5"/><path d="M3.5 19c.8-3.2 2.8-5 5.5-5s4.7 1.8 5.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M15.5 14.5c2.5.2 4.1 1.7 4.8 4.5"/></svg>
+          <span>Люди</span>
+        </button>
+        <button type="button" class="side-tab" role="tab" data-side="devices" aria-controls="devicesPanel" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18.5h2"/></svg>
+          <span>Устройства</span>
+        </button>
+        <button type="button" class="side-tab" role="tab" data-side="settings" aria-controls="settingsPanel" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.82-.33 1.7 1.7 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.51 1.7 1.7 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.51-1 1.7 1.7 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.82.33h.01a1.7 1.7 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51h.01a1.7 1.7 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.33 1.82v.01a1.7 1.7 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+          <span>Настройки</span>
+        </button>
+        <button type="button" class="side-tab" role="tab" data-side="admin" id="adminTab" aria-controls="adminPanel" aria-selected="false" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2.5 20 6v6c0 5-3.4 8.4-8 9.5C7.4 20.4 4 17 4 12V6z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></svg>
+          <span>Админ</span>
+        </button>
+      </nav>
     </aside>
 
-    <main class="chat-pane" aria-label="Переписка">
-      <header class="chat-header">
-        <button id="chatBackButton" type="button" class="back-button">Назад</button>
+    <main id="chatPane" class="chat-pane no-chat" aria-label="Переписка">
+      <div id="welcomeScreen" class="welcome-screen">
+        <div class="welcome-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" focusable="false"><path d="M4 4.5h16v11H9l-5 5z"/><path d="M8 9h8M8 12h5"/></svg>
+        </div>
+        <h2>Amini</h2>
+        <p>Защищённый end-to-end мессенджер</p>
+
+        <div class="welcome-actions">
+          <button class="welcome-action" type="button" data-welcome-action="users">
+            <span class="welcome-action-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><circle cx="10" cy="8" r="3.5"/><path d="M4.5 19c.8-3.2 2.9-5 5.5-5s4.7 1.8 5.5 5"/></svg></span>
+            <span class="welcome-action-text">
+              <strong>Найти пользователя</strong>
+              <small>Открыть список людей и начать личный чат</small>
+            </span>
+          </button>
+          <button class="welcome-action" type="button" data-welcome-action="group">
+            <span class="welcome-action-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><circle cx="8" cy="9" r="3"/><circle cx="16" cy="9" r="3"/><path d="M3.5 19c.7-2.8 2.3-4.3 4.5-4.3s3.8 1.5 4.5 4.3M11.5 19c.7-2.8 2.3-4.3 4.5-4.3s3.8 1.5 4.5 4.3"/></svg></span>
+            <span class="welcome-action-text">
+              <strong>Создать группу</strong>
+              <small>Групповой зашифрованный разговор</small>
+            </span>
+          </button>
+          <button class="welcome-action" type="button" data-welcome-action="settings">
+            <span class="welcome-action-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v2.5"/></svg></span>
+            <span class="welcome-action-text">
+              <strong>Ключи и backup</strong>
+              <small>Проверить устройства и резервные копии</small>
+            </span>
+          </button>
+        </div>
+
+        <div class="welcome-hint">Выберите чат слева или начните новый разговор</div>
+      </div>
+
+      <header id="chatHeader" class="chat-header">
+        <button id="chatBackButton" type="button" class="back-button" aria-label="Назад"><span aria-hidden="true">←</span><span class="back-label">Назад</span></button>
+        <div id="chatAvatar" class="avatar chat-avatar">A</div>
         <div class="chat-heading">
           <h2 id="chatTitle">Выберите чат</h2>
           <div id="chatMeta" class="muted"></div>
-          <div id="chatFingerprint" class="fingerprint"></div>
+          <button id="chatFingerprint" type="button" class="fingerprint" aria-label="Открыть ключи шифрования"></button>
         </div>
         <div class="chat-actions">
-          <button id="muteChatButton" type="button" disabled>Без звука</button>
-          <button id="groupInfoButton" type="button" disabled>Группа</button>
+          <button id="searchMessagesButton" type="button" class="icon-button" title="Поиск в чате" aria-label="Поиск в чате" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+          </button>
+          <button id="muteChatButton" type="button" class="action-button" aria-label="Без звука" title="Без звука" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M10.3 20a2 2 0 0 0 3.4 0"/></svg>
+            <span class="action-label">Без звука</span>
+          </button>
+          <button id="groupInfoButton" type="button" class="action-button" aria-label="Информация о группе" title="Информация о группе" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="9" cy="8" r="3.5"/><path d="M3.5 19c.8-3.2 2.8-5 5.5-5s4.7 1.8 5.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M15.5 14.5c2.5.2 4.1 1.7 4.8 4.5"/></svg>
+            <span class="action-label">Группа</span>
+          </button>
         </div>
       </header>
 
@@ -186,7 +294,7 @@
         <button id="trustKeysButton" type="button">Доверять новые ключи</button>
       </div>
 
-      <div class="message-search">
+      <div id="messageSearchBar" class="message-search" hidden>
         <input id="messageSearch" type="search" placeholder="Поиск по расшифрованным сообщениям">
         <span id="searchStatus" class="muted"></span>
       </div>
@@ -216,7 +324,7 @@
       </form>
     </main>
 
-    <aside id="detailsPane" class="details-pane" hidden></aside>
+    <aside id="detailsPane" class="details-pane" aria-label="Детали чата" hidden></aside>
   </section>
 
   <dialog id="groupDialog">
@@ -230,19 +338,6 @@
       <div class="button-row end">
         <button type="button" id="cancelGroupButton">Отмена</button>
         <button type="submit" class="primary">Создать</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="backupDialog">
-    <form id="backupForm" method="dialog" class="dialog-form">
-      <h2>Выбор резервных копий</h2>
-      <p class="muted">Выберите одну или несколько копий. Для каждой будет использован введённый пароль; если у копий разные пароли, восстановите их по отдельности.</p>
-      <div id="backupList" class="backup-list"></div>
-      <p id="backupDialogError" class="field-error"></p>
-      <div class="button-row end">
-        <button type="button" id="cancelBackupButton">Отмена</button>
-        <button type="submit" class="primary">Восстановить выбранные</button>
       </div>
     </form>
   </dialog>
