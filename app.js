@@ -3054,9 +3054,14 @@ async function openGroupDetails() {
         actions.append(makeButton(member.role === 'admin' ? 'Сделать member' : 'Сделать admin', () => void changeMemberRole(chat.id, member)));
         actions.append(makeButton('Исключить', () => void removeGroupMember(chat.id, member), 'danger'));
       }
-      const fingerprints = node('div', 'fingerprint', 'Отпечатки ключей: загрузка…');
+      const fingerprints = node('div', 'fingerprint member-fingerprints');
+      fingerprints.hidden = true;
+      const toggle = makeButton('!', () => void toggleMemberFingerprints(toggle, fingerprints, member.user_id), 'fingerprint-toggle');
+      toggle.title = 'Отпечатки ключей';
+      toggle.setAttribute('aria-label', `Отпечатки ключей: ${member.username || member.user_id}`);
+      toggle.setAttribute('aria-expanded', 'false');
+      actions.prepend(toggle);
       row.append(actions, fingerprints);
-      void renderMemberFingerprints(fingerprints, member.user_id);
       els.detailsPane.append(row);
     }
     if (['owner', 'admin'].includes(currentRole)) {
@@ -3080,12 +3085,19 @@ async function openGroupDetails() {
   }
 }
 
-async function renderMemberFingerprints(target, userId) {
+async function toggleMemberFingerprints(button, target, userId) {
+  const opening = target.hidden;
+  target.hidden = !opening;
+  button.setAttribute('aria-expanded', String(opening));
+  button.classList.toggle('active', opening);
+  if (!opening || target.dataset.loaded) return;
+  target.textContent = 'Загрузка отпечатков…';
   try {
     const keys = await fetchUserKeys(userId);
     target.textContent = keys.length
       ? `Отпечатки: ${keys.map(key => formatFingerprint(key.fingerprint)).join(' · ')}`
       : 'Активные ключи отсутствуют';
+    target.dataset.loaded = '1';
   } catch {
     target.textContent = 'Не удалось загрузить отпечатки';
   }

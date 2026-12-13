@@ -632,8 +632,25 @@ body.keyboard-open #connectionBanner:not([hidden]) ~ .app-shell {
   margin-top: 8px;
   padding: 10px;
 }
-.member-actions, .device-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.member-actions, .device-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .member-actions button, .device-actions button { min-height: 32px; border-radius: 8px; padding: 4px 8px; font-size: 12px; }
+.fingerprint-toggle {
+  width: 26px !important;
+  height: 26px;
+  min-height: 26px !important;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50% !important;
+  padding: 0 !important;
+  display: inline-flex;
+  font-weight: 700;
+}
+.fingerprint-toggle.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-container));
+  color: var(--accent);
+}
+.member-fingerprints { margin-top: 2px; }
 .backup-list-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .backup-list { display: grid; max-height: 180px; overflow: auto; gap: 6px; }
 .backup-option {
