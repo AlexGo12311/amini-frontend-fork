@@ -81,6 +81,8 @@ const state = {
   syncPromise: null,
   keyWarnings: {},
   devices: [],
+  backupChoices: new Map(),
+  backupRestoreInProgress: false,
   capabilities: { admin: false, auditor: false },
   pushSubscription: null,
   searchMatches: [],
@@ -97,7 +99,8 @@ const ids = [
   'devicesPanel', 'settingsPanel', 'adminPanel', 'newGroupButton', 'chatList', 'userSearch', 'userList',
   'moreUsersButton', 'refreshDevicesButton', 'devicesList', 'notificationsButton', 'pushStatus',
   'deleteKeysOnLogout', 'backupPassword', 'createBackupButton', 'restoreBackupButton',
-  'deleteBackupButton', 'backupStatus', 'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus',
+  'deleteBackupButton', 'backupStatus', 'backupDialog', 'backupForm', 'backupList', 'backupDialogError', 'cancelBackupButton',
+  'currentPassword', 'newPassword', 'changePasswordButton', 'passwordStatus',
   'exportDataButton', 'deleteAccountButton', 'privacyStatus', 'refreshAdminButton', 'adminUsers', 'auditEventType',
   'auditRequestId', 'loadAuditButton', 'verifyAuditButton', 'loadMetricsButton', 'auditOutput', 'auditList',
   'chatBackButton', 'chatTitle', 'chatMeta', 'chatFingerprint', 'muteChatButton', 'groupInfoButton',
@@ -158,7 +161,10 @@ function bindEvents() {
   els.refreshDevicesButton.addEventListener('click', () => void loadDevices(true));
   els.notificationsButton.addEventListener('click', () => void togglePushNotifications());
   els.createBackupButton.addEventListener('click', () => void createBackup());
-  els.restoreBackupButton.addEventListener('click', () => void restoreBackup());
+  els.restoreBackupButton.addEventListener('click', () => void openBackupDialog());
+  els.backupForm.addEventListener('submit', event => void submitBackupRestore(event));
+  els.cancelBackupButton.addEventListener('click', () => els.backupDialog.close());
+  els.backupDialog.addEventListener('close', () => state.backupChoices.clear());
   els.deleteBackupButton.addEventListener('click', () => void deleteBackup());
   els.changePasswordButton.addEventListener('click', () => void changePassword());
   els.exportDataButton.addEventListener('click', () => void exportData());
@@ -963,6 +969,7 @@ function clearSessionMemory() {
   state.lastSeq = 0;
   state.keyWarnings = {};
   state.devices = [];
+  state.backupChoices.clear();
   state.searchMatches = [];
   state.searchIndex = -1;
   state.capabilities = { admin: false, auditor: false };
@@ -2914,17 +2921,87 @@ async function createBackup() {
   } catch (error) { showError(error); }
 }
 
-async function restoreBackup() {
+async function openBackupDialog() {
+  if (state.backupRestoreInProgress) {
+    els.backupStatus.textContent = 'Восстановление backup уже выполняется';
+    return;
+  }
   const password = els.backupPassword.value;
   if (!password) {
     els.backupStatus.textContent = 'Введите пароль backup';
     return;
   }
   try {
-    els.backupStatus.textContent = 'Расшифровка backup и восстановление…';
-    const data = await api('/me/key-backups');
+    els.backupStatus.textContent = 'Загрузка списка backup…';
+    const [data, devicesData] = await Promise.all([
+      api('/me/key-backups'),
+      api('/devices').catch(() => null)
+    ]);
     const backups = itemsOf(data, 'items', 'backups');
     if (!backups.length) throw new Error('Backups не найдены');
+    const devices = new Map();
+    for (const device of itemsOf(devicesData, 'items', 'devices')) {
+      const id = device.device_id || device.id;
+      if (id) devices.set(String(id).toLowerCase(), device);
+    }
+    state.backupChoices.clear();
+    els.backupList.replaceChildren();
+    els.backupDialogError.textContent = '';
+    for (const backup of backups) {
+      const sourceDeviceId = canonicalUuid(backup.device_id || backup.deviceId, 'device_id');
+      state.backupChoices.set(sourceDeviceId, backup);
+      const device = devices.get(sourceDeviceId);
+      const label = node('label', 'backup-option');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.name = 'backupDevices';
+      checkbox.value = sourceDeviceId;
+      checkbox.checked = backups.length === 1;
+      const body = node('div', 'backup-option-body');
+      const title = `${device?.name || 'Устройство'}${sourceDeviceId === state.deviceId ? ' · текущее' : ''}`;
+      const status = device ? (device.revoked_at ? 'отозвано' : 'активно') : 'нет в списке устройств';
+      body.append(
+        node('strong', '', title),
+        node('div', 'muted', `ID: ${sourceDeviceId} · ${status}`),
+        node('div', 'muted', `Создан: ${formatTime(backup.created_at)} · обновлён: ${formatTime(backup.updated_at)}`)
+      );
+      label.append(checkbox, body);
+      els.backupList.append(label);
+    }
+    els.backupStatus.textContent = '';
+    els.backupDialog.showModal();
+  } catch (error) {
+    showError(error, els.backupStatus);
+  }
+}
+
+async function submitBackupRestore(event) {
+  event.preventDefault();
+  const selectedIds = [...els.backupList.querySelectorAll('input[name="backupDevices"]:checked')].map(input => input.value);
+  const backups = selectedIds.map(id => state.backupChoices.get(id)).filter(Boolean);
+  if (!backups.length) {
+    els.backupDialogError.textContent = 'Выберите хотя бы одну резервную копию';
+    return;
+  }
+  els.backupDialogError.textContent = '';
+  els.backupDialog.close();
+  await restoreBackup(backups);
+}
+
+async function restoreBackup(backups) {
+  const password = els.backupPassword.value;
+  if (!password) {
+    els.backupStatus.textContent = 'Введите пароль backup';
+    return;
+  }
+  if (state.backupRestoreInProgress) {
+    els.backupStatus.textContent = 'Восстановление backup уже выполняется';
+    return;
+  }
+  state.backupRestoreInProgress = true;
+  els.restoreBackupButton.disabled = true;
+  try {
+    els.backupStatus.textContent = 'Расшифровка backup и восстановление…';
     let restoredCount = 0;
     let recoveredCount = 0;
     let skippedCount = 0;
@@ -2941,7 +3018,7 @@ async function restoreBackup() {
           skippedCount += recovery.skipped;
         }
       } catch (error) {
-        errors.push(error.message || String(error));
+        errors.push(`${String(sourceDeviceId).slice(0, 8)}: ${error.message || String(error)}`);
       }
     }
     if (!restoredCount) throw new Error(errors[0] || 'Не удалось восстановить backup');
@@ -2961,9 +3038,14 @@ async function restoreBackup() {
     const parts = [`Восстановлено ключей: ${restoredCount}`];
     if (recoveredCount) parts.push(`перенесено конвертов: ${recoveredCount}`);
     if (skippedCount) parts.push(`пропущено элементов: ${skippedCount}`);
-    if (errors.length) parts.push(`ошибок backup: ${errors.length}`);
+    if (errors.length) parts.push(`ошибки: ${errors.join('; ')}`);
     els.backupStatus.textContent = parts.join(', ');
-  } catch (error) { showError(error); }
+  } catch (error) {
+    showError(error, els.backupStatus);
+  } finally {
+    state.backupRestoreInProgress = false;
+    els.restoreBackupButton.disabled = false;
+  }
 }
 
 async function recoverHistoryFromSource(sourceDeviceId, sourceEntries) {

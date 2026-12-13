@@ -121,7 +121,7 @@
           </label>
           <div class="button-row">
             <button id="createBackupButton" type="button">Создать backup</button>
-            <button id="restoreBackupButton" type="button">Восстановить ключи и историю</button>
+            <button id="restoreBackupButton" type="button">Выбрать backup и восстановить</button>
             <button id="deleteBackupButton" type="button">Удалить</button>
           </div>
           <p id="backupStatus" class="muted"></p>
@@ -230,6 +230,19 @@
       <div class="button-row end">
         <button type="button" id="cancelGroupButton">Отмена</button>
         <button type="submit" class="primary">Создать</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="backupDialog">
+    <form id="backupForm" method="dialog" class="dialog-form">
+      <h2>Выбор резервных копий</h2>
+      <p class="muted">Выберите одну или несколько копий. Для каждой будет использован введённый пароль; если у копий разные пароли, восстановите их по отдельности.</p>
+      <div id="backupList" class="backup-list"></div>
+      <p id="backupDialogError" class="field-error"></p>
+      <div class="button-row end">
+        <button type="button" id="cancelBackupButton">Отмена</button>
+        <button type="submit" class="primary">Восстановить выбранные</button>
       </div>
     </form>
   </dialog>
