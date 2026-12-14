@@ -130,6 +130,11 @@ function init() {
   setAuthTab('login');
   void checkHealth();
   void navigator.serviceWorker?.register('/sw.js').catch(() => null);
+  navigator.serviceWorker?.addEventListener('message', event => {
+    if (event.data?.type !== 'push-notification') return;
+    const payload = event.data.payload || {};
+    notifyUser(payload.body || payload.title || 'Новое сообщение', payload.chat_id || null, false, payload.message_id || null);
+  });
   void restoreSession().catch(error => {
     console.error(error);
     clearSessionMemory();
@@ -2713,7 +2718,7 @@ function handleWsEnvelope(envelope) {
       void handleDeviceEvent(payload);
       break;
     case 'notification':
-      notifyUser(payload.body || 'Новое сообщение', payload.chat_id, payload.mention);
+      notifyUser(payload.body || 'Новое сообщение', payload.chat_id, payload.mention, payload.message_id);
       break;
     case 'error':
       handleWsError(envelope, payload);
@@ -2783,7 +2788,7 @@ async function processIncomingMessage(payload, eventType = 'message') {
   }
   const muted = chat?.notifications_muted;
   const mention = (message.mentions || []).includes(state.user?.id);
-  if (mergeResult.added && eventType === 'message' && (!muted || mention)) notifyUser('Новое сообщение', message.chat_id, mention);
+  if (mergeResult.added && eventType === 'message' && (!muted || mention)) notifyUser('Новое сообщение', message.chat_id, mention, message.id);
   if (mergeResult.added || mergeResult.changed) scheduleChatsReload();
 }
 
@@ -3154,12 +3159,26 @@ async function searchLocalMessages() {
   }
 }
 
-function notifyUser(text, chatId = null, mention = false) {
+const notifiedMessageIds = new Set();
+
+function markMessageNotified(messageId) {
+  if (!messageId) return true;
+  if (notifiedMessageIds.has(messageId)) return false;
+  notifiedMessageIds.add(messageId);
+  if (notifiedMessageIds.size > 300) {
+    notifiedMessageIds.delete(notifiedMessageIds.values().next().value);
+  }
+  return true;
+}
+
+function notifyUser(text, chatId = null, mention = false, messageId = null) {
   updateDocumentTitle();
+  if (!markMessageNotified(messageId)) return;
   if (document.visibilityState === 'visible' && chatId === state.activeChatId) return;
   playNotificationSound(mention);
-  if (Notification.permission === 'granted') {
-    const notification = new Notification('Amini', { body: text, tag: chatId || 'amini' });
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    const tag = messageId ? `amini-msg:${messageId}` : `amini-chat:${chatId || 'amini'}`;
+    const notification = new Notification('Amini', { body: text, tag });
     notification.onclick = () => {
       window.focus();
       if (chatId) void selectChat(chatId);

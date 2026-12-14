@@ -7,11 +7,22 @@ self.addEventListener('push', event => {
   } catch {
     data = { body: event.data ? event.data.text() : '' };
   }
-  event.waitUntil(self.registration.showNotification(data.title || 'Amini', {
-    body: data.body || 'Новое сообщение',
-    tag: data.tag || 'amini-message',
-    data: { url: '/' }
-  }));
+  const tag = data.tag ||
+    (data.message_id ? `amini-msg:${data.message_id}` : `amini-chat:${data.chat_id || 'message'}`);
+  event.waitUntil((async () => {
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (clients.length) {
+      for (const client of clients) {
+        client.postMessage({ type: 'push-notification', payload: data });
+      }
+      return;
+    }
+    await self.registration.showNotification(data.title || 'Amini', {
+      body: data.body || data.title || 'Новое сообщение',
+      tag,
+      data: { url: '/', chatId: data.chat_id || null }
+    });
+  })());
 });
 
 self.addEventListener('notificationclick', event => {
