@@ -3687,11 +3687,22 @@ async function detectAdminCapabilities() {
   els.adminTab.hidden = !(state.capabilities.admin || state.capabilities.auditor);
 }
 
+function normalizeAdminUser(raw) {
+  const source = raw || {};
+  return {
+    ...source,
+    id: source.id || source.ID || null,
+    username: source.username || source.Username || '',
+    role: source.role || source.Role || 'user',
+    status: source.status || source.Status || 'active'
+  };
+}
+
 async function loadAdminUsers(showErrors = false) {
   if (!state.capabilities.admin) return;
   try {
     const data = await api('/admin/users');
-    renderAdminUsers(itemsOf(data, 'items', 'users'));
+    renderAdminUsers(itemsOf(data, 'items', 'users').map(normalizeAdminUser));
   } catch (error) {
     if (showErrors) showError(error);
   }
@@ -3721,28 +3732,52 @@ async function adminUserAction(user, action) {
   } catch (error) { showError(error); }
 }
 
-async function loadAudit(showErrors = false) {
+function normalizeAuditItem(raw) {
+  const source = raw || {};
+  return {
+    sequence: source.sequence ?? source.Sequence ?? null,
+    occurred_at: source.occurred_at ?? source.OccurredAt ?? null,
+    event_type: source.event_type || source.EventType || 'event',
+    object_type: source.object_type || source.ObjectType || '',
+    object_id: source.object_id || source.ObjectID || '',
+    result: source.result || source.Result || '',
+    request_id: source.request_id || source.RequestID || '',
+    metadata: source.metadata || source.Metadata || {}
+  };
+}
+
+async function loadAudit(showErrors = false, beforeSeq = null) {
   try {
-    const params = new URLSearchParams({ limit: '100' });
+    const params = new URLSearchParams({ limit: '200' });
     if (els.auditEventType.value.trim()) params.set('event_type', els.auditEventType.value.trim());
     if (els.auditRequestId.value.trim()) params.set('request_id', els.auditRequestId.value.trim());
+    if (beforeSeq) params.set('before_seq', String(beforeSeq));
     const data = await api(`/audit?${params}`);
-    renderAudit(itemsOf(data, 'items'));
+    renderAudit(itemsOf(data, 'items').map(normalizeAuditItem), Boolean(beforeSeq));
   } catch (error) {
     if (showErrors) showError(error);
   }
 }
 
-function renderAudit(items) {
-  els.auditList.replaceChildren();
+function renderAudit(items, append = false) {
+  if (!append) els.auditList.replaceChildren();
+  else els.auditList.querySelector('.audit-more')?.remove();
   for (const item of items) {
     const card = node('div', 'item-card');
+    const objectInfo = [item.object_type && `${item.object_type} ${item.object_id}`, item.request_id && `req ${item.request_id}`]
+      .filter(Boolean)
+      .join(' · ');
     card.append(
-      node('div', 'item-title', `${item.event_type || 'event'} · ${item.result || ''}`),
-      node('div', 'item-subtitle', `${formatTime(item.occurred_at)} · seq ${item.sequence || ''}`),
+      node('div', 'item-title', `${item.event_type} · ${item.result}`),
+      node('div', 'item-subtitle', `${formatTime(item.occurred_at)} · seq ${item.sequence ?? ''}`),
+      node('div', 'item-subtitle', objectInfo),
       node('div', 'item-subtitle', JSON.stringify(item.metadata || {}).slice(0, 300))
     );
     els.auditList.append(card);
+  }
+  const last = items[items.length - 1];
+  if (items.length >= 200 && last?.sequence) {
+    els.auditList.append(makeButton('Загрузить более старые записи', () => void loadAudit(true, last.sequence), 'audit-more load-more'));
   }
 }
 
