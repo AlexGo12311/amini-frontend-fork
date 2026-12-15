@@ -240,6 +240,62 @@ const aliceIncoming = await waitWs(
 assert.equal((await decryptIncoming(alice, aliceIncoming.payload)).text, reply, 'Alice decrypts reverse direct text');
 console.log('direct text A→B and B→A: ok');
 
+const quotePreview = [...text].slice(0, 200).join('');
+const quoteReplyTo = {
+  message_id: directSaved.message_id,
+  sender_id: alice.id,
+  kind: 'text',
+  preview: quotePreview
+};
+const quoteText = `Ответ с цитатой ${randomId()}`;
+const quoteClientMsgId = randomId();
+const quotePayload = await encryptedMessagePayload({
+  chatId: directId,
+  to: alice.id,
+  sender: bob,
+  recipientUserIds: [alice.id, bob.id],
+  plaintextBytes: encodeTextPayload(quoteText, quoteReplyTo),
+  type: 'text',
+  clientMsgId: quoteClientMsgId
+});
+const quoteSaved = await sendAndConfirm(bob, quotePayload);
+assert.equal(quoteSaved.duplicate, false, 'quote reply accepted as new message');
+const aliceQuoteIncoming = await waitWs(
+  alice.wsClient,
+  item => item.type === 'message' && item.payload?.client_msg_id === quoteClientMsgId,
+  'Alice quote reply'
+);
+const decodedQuote = await decryptIncoming(alice, aliceQuoteIncoming.payload);
+assert.equal(decodedQuote.text, quoteText, 'quote reply text decrypts');
+assert.deepEqual(
+  decodedQuote.reply_to,
+  { message_id: directSaved.message_id, sender_id: alice.id, kind: 'text', preview: quotePreview },
+  'reply_to survives encrypted roundtrip'
+);
+const chainText = `Ответ на ответ ${randomId()}`;
+const chainPayload = await encryptedMessagePayload({
+  chatId: directId,
+  to: bob.id,
+  sender: alice,
+  recipientUserIds: [alice.id, bob.id],
+  plaintextBytes: encodeTextPayload(chainText, {
+    message_id: quoteSaved.message_id,
+    sender_id: bob.id,
+    kind: 'text',
+    preview: quoteText.slice(0, 200)
+  }),
+  type: 'text',
+  clientMsgId: randomId()
+});
+await sendAndConfirm(alice, chainPayload);
+const bobHistory = await api(`/history?to=${encodeURIComponent(alice.id)}&limit=50`, { token: bob.accessToken });
+const chainItem = bobHistory.items.find(item => item.client_msg_id === chainPayload.client_msg_id);
+const decodedChain = await decryptIncoming(bob, chainItem);
+assert.equal(decodedChain.reply_to?.message_id, quoteSaved.message_id, 'chained reply reference survives history');
+const noReplyDecoded = await decryptIncoming(bob, bobHistory.items.find(item => item.client_msg_id === directClientMsgId));
+assert.equal(noReplyDecoded.reply_to, undefined, 'plain message has no reply_to');
+console.log('quote reply + chained reply: ok');
+
 const filePlaintext = new TextEncoder().encode(`Amini live file\n${randomId()}\n`);
 const fileClientMsgId = randomId();
 const fileEncryption = await encryptBytes(filePlaintext, fileAdditionalData(directId, fileClientMsgId, alice.deviceId));

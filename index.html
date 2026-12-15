@@ -322,6 +322,13 @@
           </svg>
         </button>
         <div class="composer-input">
+          <div id="replyBar" class="reply-bar" hidden>
+            <div class="reply-bar-content">
+              <span id="replyBarAuthor" class="reply-bar-author"></span>
+              <span id="replyBarText" class="reply-bar-text"></span>
+            </div>
+            <button id="cancelReplyButton" class="reply-bar-cancel" type="button" title="Отменить ответ" aria-label="Отменить ответ">×</button>
+          </div>
           <textarea id="messageInput" rows="1" placeholder="Сообщение" aria-label="Сообщение"></textarea>
           <div class="composer-meta">
             <span id="charCounter">0/4000</span>

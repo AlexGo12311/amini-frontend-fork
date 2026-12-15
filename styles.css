@@ -1087,3 +1087,92 @@ dialog::backdrop { background: rgb(10 18 28 / 45%); backdrop-filter: blur(3px); 
   .side-tab { font-size: 9px; }
   .side-tab svg { width: 19px; height: 19px; }
 }
+
+/* Ответы на сообщения */
+.reply-bar[hidden] { display: none; }
+.reply-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0 2px;
+  padding: 5px 6px 5px 10px;
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.reply-bar-content { display: grid; flex: 1; min-width: 0; }
+.reply-bar-author { color: var(--accent); font-size: 12px; font-weight: 700; }
+.reply-bar-text {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reply-bar-cancel {
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 17px;
+  line-height: 1;
+  padding: 4px 7px;
+}
+.reply-bar-cancel:hover { background: rgb(127 127 127 / 18%); color: var(--text); }
+
+.message-quote {
+  display: grid;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 4px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: rgb(0 0 0 / 7%);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+.message.own .message-quote { background: rgb(0 0 0 / 9%); }
+body.dark-theme .message-quote { background: rgb(255 255 255 / 8%); }
+.message-quote:not(.static):hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.message-quote.static { cursor: default; }
+.message-quote:disabled { opacity: 1; }
+.message-quote-author { overflow: hidden; color: var(--accent); font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.message-quote-text {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  opacity: .78;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-reply-action {
+  position: absolute;
+  top: 6px;
+  right: -34px;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--surface-container);
+  box-shadow: var(--shadow-small);
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  opacity: 0;
+  padding: 0;
+  place-items: center;
+  transition: opacity .15s ease;
+}
+.message.own .message-reply-action { right: auto; left: -34px; }
+.message:hover .message-reply-action,
+.message-reply-action:focus-visible { opacity: 1; }
+.message-reply-action:hover { color: var(--accent); }
+@media (hover: none) {
+  .message-reply-action { opacity: .55; }
+}

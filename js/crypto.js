@@ -382,10 +382,46 @@ export async function decryptBytes(key, data, iv, aad) {
   return new Uint8Array(plaintext);
 }
 
-export function encodeTextPayload(text) {
+export function validatedReplyTo(replyTo) {
+  if (replyTo === null || replyTo === undefined) return null;
+  if (typeof replyTo !== 'object' || Array.isArray(replyTo)) throw new Error('reply_to должен быть объектом');
+  if (!['text', 'file'].includes(replyTo.kind)) throw new Error('reply_to.kind должен быть text или file');
+  const result = {
+    message_id: canonicalUuid(replyTo.message_id, 'reply_to.message_id'),
+    sender_id: canonicalUuid(replyTo.sender_id, 'reply_to.sender_id'),
+    kind: replyTo.kind
+  };
+  if (replyTo.preview !== undefined) {
+    if (typeof replyTo.preview !== 'string' || ![...replyTo.preview].length) {
+      throw new Error('reply_to.preview должен быть непустой строкой');
+    }
+    result.preview = [...replyTo.preview].slice(0, 200).join('');
+  }
+  return result;
+}
+
+function decodeReplyToField(value) {
+  if (value === undefined || value === null) return null;
+  try {
+    return validatedReplyTo(value);
+  } catch {
+    return null;
+  }
+}
+
+function attachReplyTo(payload, replyTo) {
+  if (replyTo) payload.reply_to = replyTo;
+  else delete payload.reply_to;
+  return payload;
+}
+
+export function encodeTextPayload(text, replyTo = null) {
   if (typeof text !== 'string') throw new Error('Текст сообщения должен быть строкой');
   if ([...text].length > MAX_TEXT_CODEPOINTS) throw new Error('Текст сообщения превышает 4000 кодовых точек');
-  const bytes = utf8ToBytes(JSON.stringify({ v: 1, kind: 'text', text }));
+  const payload = { v: 1, kind: 'text', text };
+  const validatedReply = validatedReplyTo(replyTo);
+  if (validatedReply) payload.reply_to = validatedReply;
+  const bytes = utf8ToBytes(JSON.stringify(payload));
   if (bytes.length > MAX_MESSAGE_PLAINTEXT_BYTES) throw new Error('Сериализованное сообщение превышает лимит 16368 байт');
   return bytes;
 }
@@ -413,8 +449,10 @@ function validatedFileMetadata(metadata) {
   };
 }
 
-export function encodeFilePayload(metadata) {
+export function encodeFilePayload(metadata, replyTo = null) {
   const normalized = validatedFileMetadata(metadata);
+  const validatedReply = validatedReplyTo(replyTo);
+  if (validatedReply) normalized.reply_to = validatedReply;
   const bytes = utf8ToBytes(JSON.stringify(normalized));
   if (bytes.length > MAX_MESSAGE_PLAINTEXT_BYTES) throw new Error('Сериализованное описание файла превышает лимит 16368 байт');
   return bytes;
@@ -433,13 +471,14 @@ export function decodeMessagePayload(bytes, expectedType) {
   if (payload.kind !== expectedType) {
     throw new Error('Внутренний kind сообщения не совпадает с внешним type');
   }
+  const replyTo = decodeReplyToField(payload.reply_to);
   if (payload.kind === 'text') {
     if (typeof payload.text !== 'string' || [...payload.text].length > MAX_TEXT_CODEPOINTS) {
       throw new Error('Некорректный текст в зашифрованном сообщении');
     }
-    return payload;
+    return attachReplyTo(payload, replyTo);
   }
-  if (payload.kind === 'file') return validatedFileMetadata(payload);
+  if (payload.kind === 'file') return attachReplyTo(validatedFileMetadata(payload), replyTo);
   throw new Error('Неподдерживаемый kind зашифрованного сообщения');
 }
 

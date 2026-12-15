@@ -72,6 +72,8 @@ const state = {
   plaintext: {},
   fileMeta: {},
   fileKeys: {},
+  replyTo: {},
+  replyTarget: null,
   pending: new Map(),
   online: new Set(),
   ws: null,
@@ -116,7 +118,8 @@ const ids = [
   'searchMessagesButton', 'muteChatButton', 'groupInfoButton',
   'keyWarning', 'keyWarningText', 'trustKeysButton', 'messageSearchBar', 'messageSearch', 'searchStatus', 'messages',
   'composerForm', 'fileInput', 'attachmentButton', 'messageInput', 'charCounter', 'convertLongButton',
-  'sendButton', 'groupDialog', 'groupForm', 'groupName', 'groupMembers', 'groupError', 'cancelGroupButton',
+  'sendButton', 'replyBar', 'replyBarAuthor', 'replyBarText', 'cancelReplyButton',
+  'groupDialog', 'groupForm', 'groupName', 'groupMembers', 'groupError', 'cancelGroupButton',
   'detailsPane'
 ];
 
@@ -189,6 +192,11 @@ function bindEvents() {
       event.preventDefault();
       els.composerForm.requestSubmit();
     }
+    if (event.key === 'Escape' && state.replyTarget) cancelReply();
+  });
+  els.cancelReplyButton.addEventListener('click', () => {
+    cancelReply();
+    els.messageInput.focus();
   });
   els.attachmentButton.addEventListener('click', () => els.fileInput.click());
   els.fileInput.addEventListener('change', () => void sendSelectedFile());
@@ -1086,6 +1094,8 @@ function clearSessionMemory() {
   state.plaintext = {};
   state.fileMeta = {};
   state.fileKeys = {};
+  state.replyTo = {};
+  state.replyTarget = null;
   state.pending.clear();
   state.online = new Set();
   state.lastSeq = 0;
@@ -1265,6 +1275,9 @@ async function loadChats() {
     }
     return chat;
   }).filter(chat => chat.id);
+  for (const old of previous.values()) {
+    if (old.serverExists === false && !state.chats.some(chat => chat.id === old.id)) state.chats.push(old);
+  }
   renderChats();
   updateDocumentTitle();
   scheduleDirectChatPeerResolution();
@@ -1486,7 +1499,10 @@ async function findDirectPeerInUsers(chat, users) {
 async function selectChat(chatId) {
   const previousChatId = state.activeChatId;
   state.activeChatId = chatId;
-  if (previousChatId !== chatId) els.detailsPane.hidden = true;
+  if (previousChatId !== chatId) {
+    els.detailsPane.hidden = true;
+    cancelReply();
+  }
   els.appView.classList.add('chat-open');
   renderChats();
   renderChatHeader();
@@ -1511,6 +1527,7 @@ async function selectChat(chatId) {
 
 function closeChatView() {
   state.activeChatId = null;
+  cancelReply();
   els.detailsPane.hidden = true;
   els.appView.classList.remove('chat-open');
   renderChats();
@@ -1825,6 +1842,9 @@ function renderMessage(message, item = node('article')) {
     (message.available === false ? 'Сообщение недоступно на этом устройстве' : 'Расшифровка…');
   const status = message.pending ? 'pending' : message.failed ? 'failed' : (message.status || 'sent');
   const hasFile = Boolean(message.type === 'file' && state.fileMeta[message.id]);
+  const replyData = state.replyTo[message.id] || message.localReplyTo || null;
+  const quote = replyData ? quoteDisplayInfo(replyData, message.chat_id) : null;
+  const canReply = Boolean(replyTargetForMessage(message));
   const signature = JSON.stringify([
     message.id || message.client_msg_id,
     own,
@@ -1837,7 +1857,9 @@ function renderMessage(message, item = node('article')) {
     message.type || '',
     message.created_at || 0,
     message.seq || 0,
-    message.available !== false
+    message.available !== false,
+    canReply,
+    quote ? [quote.author, quote.snippet, quote.jumpable, quote.targetId] : null
   ]);
   if (item.dataset.renderSignature === signature) return item;
   item.dataset.renderSignature = signature;
@@ -1849,6 +1871,22 @@ function renderMessage(message, item = node('article')) {
   item.dataset.messageId = message.id || message.client_msg_id;
   item.replaceChildren();
   if (author) item.append(node('div', 'message-author', author));
+  if (quote) {
+    const quoteNode = node('button', `message-quote${quote.jumpable ? '' : ' static'}`);
+    quoteNode.type = 'button';
+    quoteNode.append(node('span', 'message-quote-author', quote.author));
+    quoteNode.append(node('span', 'message-quote-text', quote.snippet));
+    if (quote.jumpable) {
+      quoteNode.title = 'Перейти к исходному сообщению';
+      quoteNode.addEventListener('click', event => {
+        event.stopPropagation();
+        jumpToMessage(quote.targetId);
+      });
+    } else {
+      quoteNode.disabled = true;
+    }
+    item.append(quoteNode);
+  }
   item.append(node('div', 'message-text', text));
   if (hasFile) {
     item.append(makeButton('Скачать файл', () => void downloadFile(message), 'file-download'));
@@ -1865,6 +1903,17 @@ function renderMessage(message, item = node('article')) {
   item.append(meta);
   if (own && message.failed) {
     item.append(makeButton('Повторить отправку', () => void retryFailedPending(message.client_msg_id || message.id), 'retry-message'));
+  }
+  if (canReply) {
+    const replyButton = node('button', 'message-reply-action', '↩');
+    replyButton.type = 'button';
+    replyButton.title = 'Ответить';
+    replyButton.setAttribute('aria-label', 'Ответить на сообщение');
+    replyButton.addEventListener('click', event => {
+      event.stopPropagation();
+      startReply(message);
+    });
+    item.append(replyButton);
   }
   return item;
 }
@@ -1957,6 +2006,7 @@ function textCacheEntry(message, text) {
 }
 
 async function applyDecodedMessage(message, payload) {
+  if (payload.reply_to) state.replyTo[message.id] = payload.reply_to;
   if (payload.kind === 'file') {
     state.fileMeta[message.id] = payload;
     state.fileKeys[message.id] = await importAesKeyBytes(base64ToBytes(payload.file_key));
@@ -2171,7 +2221,8 @@ function upsertLocalPending(pending) {
     pending: pending.status !== 'failed',
     failed: pending.status === 'failed',
     localOwn: true,
-    localPlaintext: pending.plaintext
+    localPlaintext: pending.plaintext,
+    localReplyTo: pending.replyTo || null
   }]);
 }
 
@@ -2239,7 +2290,7 @@ async function materializePendingDraft(pending) {
     if (pending.deviceId !== state.deviceId) throw new Error('Отложенное сообщение принадлежит другому устройству');
     const prepared = await prepareEncryptedMessage(
       chat,
-      encodeTextPayload(pending.plaintext),
+      encodeTextPayload(pending.plaintext, pending.replyTo || null),
       pending.type,
       mentionsFromText(pending.plaintext, chat),
       pending.clientMsgId
@@ -2337,6 +2388,116 @@ function mentionsFromText(text, chat) {
   return [...new Set(result)];
 }
 
+function replyTargetForMessage(message) {
+  if (!message?.id || message.pending || message.failed) return null;
+  if (message.id === message.client_msg_id) return null;
+  if (!message.sender_id) return null;
+  try {
+    return {
+      message_id: canonicalUuid(message.id),
+      sender_id: canonicalUuid(message.sender_id),
+      kind: message.type === 'file' ? 'file' : 'text',
+      chatId: canonicalChatId(message.chat_id)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function originalMessageFor(target) {
+  return (state.messages[target.chatId] || []).find(item => item.id === target.message_id) || null;
+}
+
+function replyPreviewFor(target) {
+  const original = originalMessageFor(target);
+  if (target.kind === 'file') {
+    const name = original ? state.fileMeta[original.id]?.name : target.fileName;
+    const cleaned = name ? String(name).split(/[\\/]/).pop().trim() : '';
+    return cleaned ? [...cleaned].slice(0, 200).join('') : undefined;
+  }
+  const text = original ? (state.plaintext[original.id] || original.localPlaintext || '') : '';
+  if (!text || text === DECRYPTION_FAILURE_TEXT) return undefined;
+  return [...text].slice(0, 200).join('');
+}
+
+function buildReplyToPayload(target) {
+  const payload = {
+    message_id: target.message_id,
+    sender_id: target.sender_id,
+    kind: target.kind
+  };
+  const preview = replyPreviewFor(target);
+  if (preview) payload.preview = preview;
+  return payload;
+}
+
+function activeReplyTarget(chat) {
+  if (!state.replyTarget || !state.activeChatId) return null;
+  if (chat && state.replyTarget.chatId !== canonicalChatId(chat.id)) return null;
+  try {
+    return state.replyTarget.chatId === canonicalChatId(state.activeChatId) ? state.replyTarget : null;
+  } catch {
+    return null;
+  }
+}
+
+function startReply(message) {
+  const target = replyTargetForMessage(message);
+  if (!target) return;
+  const meta = state.fileMeta[message.id];
+  if (target.kind === 'file' && meta?.name) target.fileName = meta.name;
+  state.replyTarget = target;
+  updateReplyBar();
+  els.messageInput.focus();
+}
+
+function cancelReply() {
+  if (!state.replyTarget) return;
+  state.replyTarget = null;
+  updateReplyBar();
+}
+
+function updateReplyBar() {
+  const chat = activeChat();
+  const target = activeReplyTarget(chat);
+  els.replyBar.hidden = !target;
+  if (!target) return;
+  els.replyBarAuthor.textContent = `Ответ: ${usernameById(target.sender_id)}`;
+  els.replyBarText.textContent = replyPreviewFor(target) || (target.kind === 'file' ? 'Файл' : 'Сообщение');
+}
+
+function quoteDisplayInfo(reply, chatId) {
+  const original = (state.messages[chatId] || []).find(item => item.id === reply.message_id);
+  const senderId = original?.sender_id || reply.sender_id;
+  const kind = original?.type === 'file' ? 'file' : (original?.type === 'text' ? 'text' : reply.kind);
+  let snippet = '';
+  if (original && original.available !== false) {
+    if (kind === 'file') {
+      const name = state.fileMeta[original.id]?.name;
+      if (name) snippet = `Файл: ${name}`;
+    } else {
+      const text = state.plaintext[original.id] || original.localPlaintext || '';
+      if (text && text !== DECRYPTION_FAILURE_TEXT) snippet = text;
+    }
+  }
+  if (!snippet && typeof reply.preview === 'string') snippet = reply.preview;
+  if (!snippet) snippet = original ? (kind === 'file' ? 'Файл' : 'Сообщение') : 'Исходное сообщение недоступно';
+  return {
+    author: usernameById(senderId),
+    snippet: [...snippet].slice(0, 140).join(''),
+    jumpable: Boolean(original),
+    targetId: reply.message_id
+  };
+}
+
+function jumpToMessage(messageId) {
+  const target = els.messages.querySelector(`[data-message-id="${escapeId(messageId)}"]`);
+  if (!target) return;
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  target.classList.add('highlight');
+  setTimeout(() => target.classList.remove('highlight'), 1800);
+}
+
 async function sendCurrentMessage(event) {
   event.preventDefault();
   const chat = activeChat();
@@ -2346,16 +2507,21 @@ async function sendCurrentMessage(event) {
     setNotice('Сообщение слишком длинное для текстового формата. Отправьте его как файл.', true);
     return;
   }
+  const replyTarget = activeReplyTarget(chat);
+  const replyTo = replyTarget ? buildReplyToPayload(replyTarget) : null;
+  const extra = replyTo ? { replyTo } : {};
   try {
-    const plaintextBytes = encodeTextPayload(text);
+    const plaintextBytes = encodeTextPayload(text, replyTo);
     const prepared = await prepareEncryptedMessage(chat, plaintextBytes, 'text', mentionsFromText(text, chat));
-    await queueMessage(chat, prepared.payload, text, 'text');
+    await queueMessage(chat, prepared.payload, text, 'text', extra);
     els.messageInput.value = '';
+    cancelReply();
     updateComposer();
   } catch (error) {
     if (isOfflineLikeError(error)) {
-      await queueDraftMessage(chat, text, 'text');
+      await queueDraftMessage(chat, text, 'text', extra);
       els.messageInput.value = '';
+      cancelReply();
       updateComposer();
       return;
     }
@@ -2450,11 +2616,15 @@ async function sendEncryptedFile(file) {
       file_key: bytesToBase64(fileKeyBytes),
       file_iv: fileEncryption.iv
     };
-    const metadataBytes = encodeFilePayload(metadata);
+    const replyTarget = activeReplyTarget(chat);
+    const replyTo = replyTarget ? buildReplyToPayload(replyTarget) : null;
+    const metadataBytes = encodeFilePayload(metadata, replyTo);
     const prepared = await prepareEncryptedMessage(chat, metadataBytes, 'file', [], clientMsgId);
     await queueMessage(chat, prepared.payload, `Файл: ${metadata.name} (${formatBytes(file.size)})`, 'file', {
-      fileMeta: metadata
+      fileMeta: metadata,
+      ...(replyTo ? { replyTo } : {})
     });
+    cancelReply();
     setNotice('Файл отправлен');
   } catch (error) {
     handleEncryptionOrSendError(error, chat);
@@ -2752,6 +2922,7 @@ async function handleMessageSaved(payload) {
       available: true
     });
     state.plaintext[message.id] = pending.plaintext;
+    if (pending.replyTo) state.replyTo[message.id] = pending.replyTo;
     if (pending.fileMeta) {
       state.fileMeta[message.id] = pending.fileMeta;
       state.fileKeys[message.id] = await importAesKeyBytes(base64ToBytes(pending.fileMeta.file_key));
@@ -2813,8 +2984,8 @@ async function retryPendingAfterKeyMismatch(pending) {
     }
 
     const bytes = pending.type === 'file' && pending.fileMeta
-      ? encodeFilePayload(pending.fileMeta)
-      : encodeTextPayload(pending.plaintext);
+      ? encodeFilePayload(pending.fileMeta, pending.replyTo || null)
+      : encodeTextPayload(pending.plaintext, pending.replyTo || null);
     const mentions = pending.payload?.mentions || mentionsFromText(pending.plaintext, chat);
     const prepared = await prepareEncryptedMessage(chat, bytes, pending.type, mentions, pending.clientMsgId);
     prepared.payload.client_msg_id = pending.clientMsgId;
