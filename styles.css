@@ -880,6 +880,7 @@ body.keyboard-open #connectionBanner:not([hidden]) ~ .app-shell {
   border-bottom-right-radius: 5px;
   background: var(--bubble-own);
 }
+.message { -webkit-touch-callout: none; }
 .message.pending { opacity: .72; }
 .message.failed { box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 70%, transparent); }
 .message.highlight { box-shadow: 0 0 0 2px var(--accent), 0 2px 9px rgb(17 27 33 / 18%); }
@@ -911,14 +912,19 @@ body.keyboard-open #connectionBanner:not([hidden]) ~ .app-shell {
 .load-more { align-self: center; width: auto; margin: 4px auto 8px; border-radius: 18px; font-size: 12px; }
 
 .composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-header);
+  padding: 10px 16px 12px;
+  padding-bottom: calc(12px + env(safe-area-inset-bottom));
+}
+.composer-row {
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr) 44px;
   align-items: end;
   gap: 10px;
-  border-top: 1px solid var(--border);
-  background: var(--surface-header);
-  padding: 12px 16px;
-  padding-bottom: calc(12px + env(safe-area-inset-bottom));
 }
 .composer svg {
   width: 21px;
@@ -1093,19 +1099,29 @@ dialog::backdrop { background: rgb(10 18 28 / 45%); backdrop-filter: blur(3px); 
 .reply-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin: 3px 0 2px;
-  padding: 5px 6px 5px 10px;
+  gap: 10px;
+  padding: 7px 8px 7px 12px;
+  border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+.reply-bar-icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
 }
 .reply-bar-content { display: grid; flex: 1; min-width: 0; }
-.reply-bar-author { color: var(--accent); font-size: 12px; font-weight: 700; }
+.reply-bar-author { overflow: hidden; color: var(--accent); font-size: 12.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .reply-bar-text {
   overflow: hidden;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1120,6 +1136,39 @@ dialog::backdrop { background: rgb(10 18 28 / 45%); backdrop-filter: blur(3px); 
   padding: 4px 7px;
 }
 .reply-bar-cancel:hover { background: rgb(127 127 127 / 18%); color: var(--text); }
+
+.context-menu-backdrop {
+  position: fixed;
+  z-index: 900;
+  background: transparent;
+  inset: 0;
+}
+.context-menu {
+  position: fixed;
+  z-index: 901;
+  min-width: 150px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-container);
+  box-shadow: var(--shadow-soft);
+  animation: fadeIn .12s ease;
+}
+.context-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13.5px;
+  padding: 8px 12px;
+  text-align: left;
+}
+.context-menu-item:hover { background: var(--surface-hover); color: var(--accent); }
 
 .message-quote {
   display: grid;

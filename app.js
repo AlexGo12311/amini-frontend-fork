@@ -185,6 +185,7 @@ function bindEvents() {
   els.groupInfoButton.addEventListener('click', () => void openGroupDetails());
   els.trustKeysButton.addEventListener('click', () => void trustChangedKeys());
   els.messages.addEventListener('scroll', () => void maybeLoadOlder());
+  initMessageMenu();
   els.composerForm.addEventListener('submit', event => void sendCurrentMessage(event));
   els.messageInput.addEventListener('input', updateComposer);
   els.messageInput.addEventListener('keydown', event => {
@@ -1502,6 +1503,7 @@ async function selectChat(chatId) {
   if (previousChatId !== chatId) {
     els.detailsPane.hidden = true;
     cancelReply();
+    closeMessageMenu();
   }
   els.appView.classList.add('chat-open');
   renderChats();
@@ -1528,6 +1530,7 @@ async function selectChat(chatId) {
 function closeChatView() {
   state.activeChatId = null;
   cancelReply();
+  closeMessageMenu();
   els.detailsPane.hidden = true;
   els.appView.classList.remove('chat-open');
   renderChats();
@@ -2496,6 +2499,101 @@ function jumpToMessage(messageId) {
   target.scrollIntoView({ block: 'center', behavior: 'smooth' });
   target.classList.add('highlight');
   setTimeout(() => target.classList.remove('highlight'), 1800);
+}
+
+let activeMessageMenu = null;
+
+function closeMessageMenu() {
+  if (!activeMessageMenu) return;
+  activeMessageMenu.backdrop.remove();
+  activeMessageMenu.menu.remove();
+  activeMessageMenu = null;
+}
+
+function showMessageMenu(x, y, message) {
+  closeMessageMenu();
+  const backdrop = node('div', 'context-menu-backdrop');
+  const menu = node('div', 'context-menu');
+  menu.setAttribute('role', 'menu');
+  const replyItem = makeButton('Ответить', () => {
+    closeMessageMenu();
+    startReply(message);
+  }, 'context-menu-item');
+  replyItem.setAttribute('role', 'menuitem');
+  menu.append(replyItem);
+  const copyText = state.plaintext[message.id] || message.localPlaintext || '';
+  if (copyText && copyText !== DECRYPTION_FAILURE_TEXT && message.type !== 'file') {
+    const copyItem = makeButton('Копировать текст', () => {
+      closeMessageMenu();
+      navigator.clipboard?.writeText(copyText).then(
+        () => setNotice('Текст скопирован'),
+        () => setNotice('Не удалось скопировать текст', true)
+      );
+    }, 'context-menu-item');
+    copyItem.setAttribute('role', 'menuitem');
+    menu.append(copyItem);
+  }
+  document.body.append(backdrop, menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  backdrop.addEventListener('pointerdown', closeMessageMenu);
+  backdrop.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    closeMessageMenu();
+  });
+  activeMessageMenu = { menu, backdrop };
+  try { window.getSelection()?.removeAllRanges(); } catch { /* выделение не критично */ }
+}
+
+function messageFromElement(element) {
+  const item = element.closest?.('.message');
+  if (!item) return null;
+  const id = item.dataset.messageId;
+  if (!id) return null;
+  return (state.messages[state.activeChatId] || []).find(message => (message.id || message.client_msg_id) === id) || null;
+}
+
+let longPressState = null;
+
+function cancelLongPress() {
+  if (longPressState?.timer) clearTimeout(longPressState.timer);
+  longPressState = null;
+}
+
+function initMessageMenu() {
+  els.messages.addEventListener('contextmenu', event => {
+    const message = messageFromElement(event.target);
+    if (!message || !replyTargetForMessage(message)) return;
+    event.preventDefault();
+    showMessageMenu(event.clientX, event.clientY, message);
+  });
+  els.messages.addEventListener('touchstart', event => {
+    const message = messageFromElement(event.target);
+    if (!message || !replyTargetForMessage(message)) return;
+    const touch = event.touches[0];
+    cancelLongPress();
+    longPressState = {
+      x: touch.clientX,
+      y: touch.clientY,
+      message,
+      timer: setTimeout(() => {
+        showMessageMenu(longPressState.x, longPressState.y, longPressState.message);
+        longPressState = null;
+      }, 500)
+    };
+  }, { passive: true });
+  els.messages.addEventListener('touchmove', event => {
+    if (!longPressState) return;
+    const touch = event.touches[0];
+    if (Math.hypot(touch.clientX - longPressState.x, touch.clientY - longPressState.y) > 10) cancelLongPress();
+  }, { passive: true });
+  els.messages.addEventListener('touchend', cancelLongPress, { passive: true });
+  els.messages.addEventListener('touchcancel', cancelLongPress, { passive: true });
+  els.messages.addEventListener('scroll', closeMessageMenu, { passive: true });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeMessageMenu();
+  });
 }
 
 async function sendCurrentMessage(event) {
