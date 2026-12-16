@@ -3164,3 +3164,13 @@ body {
   #appView .panel-search { padding: 8px; }
   #appView .side-tab { font-size: 9px; }
 }
+
+
+/* Preserve the fork's intentional empty-chat state over imported #log/#composer rules. */
+#appView #chatPane.no-chat #chatHeader,
+#appView #chatPane.no-chat #keyWarning,
+#appView #chatPane.no-chat #messageSearchBar,
+#appView #chatPane.no-chat #messages,
+#appView #chatPane.no-chat #composerForm {
+  display: none !important;
+}
