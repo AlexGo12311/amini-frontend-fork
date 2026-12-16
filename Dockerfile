@@ -7,7 +7,7 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-COPY server.js index.html styles.css app.js sw.js favicon.svg ./
+COPY server.js index.html styles.css synapse-appearance.css app.js sw.js favicon.svg ./
 COPY js ./js
 
 USER node:node
